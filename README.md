@@ -80,6 +80,7 @@ python viento.py           # evaluar con viento sobre el torso
 ```bash
 cd TD3
 python td3_train.py --run_name TD3_base --stage env --total_steps 3000000   # línea base: recompensa original del ambiente
+# por defecto usa retornos de 3 pasos y LayerNorm en los críticos; TD3 original: --n_step 1 --no_layernorm
 python td3_train.py --run_name TD3_stage1_balance --stage balance    # etapa 1: equilibrio
 python td3_train.py --run_name TD3_stage2_walk --stage walk          # etapa 2: caminata
 python td3_train.py --run_name TD3_stage2_walk --stage walk \

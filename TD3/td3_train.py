@@ -35,11 +35,14 @@ def format_time(seconds: float) -> str:
     return f"{m:d}m {s:02d}s"
 
 
-def mlp(sizes, activation=nn.ReLU, output_activation=nn.Identity):
+def mlp(sizes, activation=nn.ReLU, output_activation=nn.Identity, layernorm=False):
     layers = []
     for i in range(len(sizes) - 1):
-        act = activation if i < len(sizes) - 2 else output_activation
-        layers += [nn.Linear(sizes[i], sizes[i + 1]), act()]
+        last = i == len(sizes) - 2
+        layers.append(nn.Linear(sizes[i], sizes[i + 1]))
+        if layernorm and not last:
+            layers.append(nn.LayerNorm(sizes[i + 1]))
+        layers.append(output_activation() if last else activation())
     return nn.Sequential(*layers)
 
 
@@ -79,18 +82,18 @@ class ReplayBuffer:
         self.obs2_buf = np.zeros((size, obs_dim), dtype=np.float32)
         self.act_buf = np.zeros((size, act_dim), dtype=np.float32)
         self.rew_buf = np.zeros((size, 1), dtype=np.float32)
-        self.done_buf = np.zeros((size, 1), dtype=np.float32)
+        self.disc_buf = np.zeros((size, 1), dtype=np.float32)  # descuento del bootstrap: γ^m, o 0 si cayó
         self.max_size = size
         self.ptr = 0
         self.size = 0
         self.device = device
 
-    def store(self, obs, act, rew, obs2, done):
+    def store(self, obs, act, rew, obs2, disc):
         self.obs_buf[self.ptr] = obs
         self.act_buf[self.ptr] = act
         self.rew_buf[self.ptr] = rew
         self.obs2_buf[self.ptr] = obs2
-        self.done_buf[self.ptr] = done
+        self.disc_buf[self.ptr] = disc
         self.ptr = (self.ptr + 1) % self.max_size
         self.size = min(self.size + 1, self.max_size)
 
@@ -101,17 +104,39 @@ class ReplayBuffer:
             act=torch.as_tensor(self.act_buf[idxs], device=self.device),
             rew=torch.as_tensor(self.rew_buf[idxs], device=self.device),
             obs2=torch.as_tensor(norm(self.obs2_buf[idxs]), device=self.device),
-            done=torch.as_tensor(self.done_buf[idxs], device=self.device),
+            disc=torch.as_tensor(self.disc_buf[idxs], device=self.device),
         )
+
+
+class NStepBuffer:
+    """Junta n pasos en una transición: R = r0 + γ r1 + ... + γ^(m-1) r(m-1), y el bootstrap
+    usa el estado m pasos después con descuento γ^m (0 si el episodio terminó por caída).
+    Al llegar al límite de tiempo (truncated) sí se hace bootstrap. Con n=1 es TD3 normal."""
+    def __init__(self, n, gamma):
+        self.n, self.gamma = n, gamma
+        self.q = deque()
+
+    def push(self, obs, act, rew, obs2, terminated, truncated):
+        """Devuelve la lista de transiciones (obs, act, R, obs_m, disc) listas para el replay buffer."""
+        self.q.append((obs, act, rew))
+        out = []
+        while self.q and (terminated or truncated or len(self.q) == self.n):
+            R = sum(self.gamma ** k * r for k, (_, _, r) in enumerate(self.q))
+            disc = 0.0 if terminated else self.gamma ** len(self.q)
+            o, a, _ = self.q.popleft()
+            out.append((o, a, R, obs2, disc))
+            if not (terminated or truncated):
+                break
+        return out
 
 
 # -----------------------------
 # Networks
 # -----------------------------
 class Actor(nn.Module):
-    def __init__(self, obs_dim, act_dim, act_limit):
+    def __init__(self, obs_dim, act_dim, act_limit, hidden=(256, 256)):
         super().__init__()
-        self.net = mlp([obs_dim, 256, 256, act_dim], activation=nn.ReLU, output_activation=nn.Tanh)
+        self.net = mlp([obs_dim, *hidden, act_dim], activation=nn.ReLU, output_activation=nn.Tanh)
         self.act_limit = act_limit
 
     def forward(self, obs):
@@ -119,9 +144,10 @@ class Actor(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, obs_dim, act_dim):
+    def __init__(self, obs_dim, act_dim, hidden=(256, 256), layernorm=False):
         super().__init__()
-        self.q = mlp([obs_dim + act_dim, 256, 256, 1], activation=nn.ReLU, output_activation=nn.Identity)
+        self.q = mlp([obs_dim + act_dim, *hidden, 1], activation=nn.ReLU, output_activation=nn.Identity,
+                     layernorm=layernorm)
 
     def forward(self, obs, act):
         return self.q(torch.cat([obs, act], dim=-1))
@@ -150,6 +176,11 @@ class TD3Config:
     gamma: float = 0.99
     tau: float = 0.005
     policy_delay: int = 2
+
+    # Mejoras sobre TD3 original (con n_step=1 y critic_layernorm=False es TD3 original)
+    hidden: tuple = (256, 256)
+    critic_layernorm: bool = True   # LayerNorm en los críticos: estabiliza los valores Q (llegan a miles)
+    n_step: int = 3                 # retornos de n pasos: la recompensa llega antes a las acciones que la causaron
 
     # Behavior noise (exploración)
     act_noise: float = 0.1          # antes 0.05
@@ -589,6 +620,8 @@ def main():
                     help="env: recompensa original del ambiente (línea base); balance/walk: recompensa modificada")
     ap.add_argument("--ignore_env_reward", action="store_true",
                     help="En balance/walk, usar solo la recompensa modificada, sin la del ambiente")
+    ap.add_argument("--n_step", type=int, default=3, help="Retornos de n pasos (1 = TD3 original)")
+    ap.add_argument("--no_layernorm", action="store_true", help="Críticos sin LayerNorm (TD3 original)")
     ap.add_argument("--render_eval", action="store_true")
     ap.add_argument("--eval_every", type=int, default=100_000)
     ap.add_argument("--save_every", type=int, default=200_000)
@@ -615,6 +648,8 @@ def main():
     seed=args.seed,
     stage=args.stage,
     ignore_env_reward=bool(args.ignore_env_reward),
+    n_step=int(args.n_step),
+    critic_layernorm=not args.no_layernorm,
     render_eval=bool(args.render_eval),
     device=args.device,
     eval_every=int(args.eval_every),
@@ -647,14 +682,13 @@ def main():
     act_dim = env.action_space.shape[0]
     act_limit = float(env.action_space.high[0])
 
-    actor = Actor(obs_dim, act_dim, act_limit).to(device)
-    actor_targ = Actor(obs_dim, act_dim, act_limit).to(device)
+    actor = Actor(obs_dim, act_dim, act_limit, cfg.hidden).to(device)
+    actor_targ = Actor(obs_dim, act_dim, act_limit, cfg.hidden).to(device)
     actor_targ.load_state_dict(actor.state_dict())
 
-    critic1 = Critic(obs_dim, act_dim).to(device)
-    critic2 = Critic(obs_dim, act_dim).to(device)
-    critic1_targ = Critic(obs_dim, act_dim).to(device)
-    critic2_targ = Critic(obs_dim, act_dim).to(device)
+    def make_critic():
+        return Critic(obs_dim, act_dim, cfg.hidden, cfg.critic_layernorm).to(device)
+    critic1, critic2, critic1_targ, critic2_targ = make_critic(), make_critic(), make_critic(), make_critic()
     critic1_targ.load_state_dict(critic1.state_dict())
     critic2_targ.load_state_dict(critic2.state_dict())
 
@@ -663,7 +697,9 @@ def main():
     q2_opt = optim.Adam(critic2.parameters(), lr=cfg.q_lr)
 
     rb = ReplayBuffer(obs_dim, act_dim, cfg.replay_size, device=device)
+    nstep = NStepBuffer(cfg.n_step, cfg.gamma)
     norm = RunningNorm(obs_dim)
+    print(f"[TD3] stage={cfg.stage} | n_step={cfg.n_step} | critic_layernorm={cfg.critic_layernorm} | device={device}")
 
     # ---- Resume support ----
     start_step = 0
@@ -783,7 +819,8 @@ def main():
             norm.update(obs2)
 
             # solo una caída corta el bootstrap; llegar al límite de tiempo (truncated) no
-            rb.store(obs, act, rew, obs2, float(terminated))
+            for tr in nstep.push(obs, act, rew, obs2, terminated, truncated):
+                rb.store(*tr)
 
             obs = obs2
             ep_ret += float(rew)
@@ -814,7 +851,7 @@ def main():
 
                 for j in range(cfg.updates_per_block):
                     batch = rb.sample_batch(cfg.batch_size, norm)
-                    o, a, r, o2, d = batch["obs"], batch["act"], batch["rew"], batch["obs2"], batch["done"]
+                    o, a, r, o2, disc = batch["obs"], batch["act"], batch["rew"], batch["obs2"], batch["disc"]
 
                     with torch.no_grad():
                         noise = torch.randn_like(a) * (cfg.target_noise * act_limit)
@@ -825,7 +862,7 @@ def main():
                         q1_t = critic1_targ(o2, a2)
                         q2_t = critic2_targ(o2, a2)
                         q_targ = torch.min(q1_t, q2_t)
-                        backup = r + cfg.gamma * (1 - d) * q_targ
+                        backup = r + disc * q_targ  # disc = γ^m, o 0 si el episodio terminó por caída
 
                     q1 = critic1(o, a)
                     q2 = critic2(o, a)

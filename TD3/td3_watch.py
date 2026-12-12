@@ -31,7 +31,7 @@ def main():
     act_dim = env.action_space.shape[0]
     act_limit = float(env.action_space.high[0])
 
-    actor = Actor(obs_dim, act_dim, act_limit)
+    actor = Actor(obs_dim, act_dim, act_limit, cfg.hidden)
     actor.load_state_dict(data["actor"])
     actor.eval()
 

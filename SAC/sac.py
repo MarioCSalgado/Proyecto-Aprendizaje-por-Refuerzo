@@ -15,7 +15,7 @@ from tqdm import tqdm
 # 1. CONFIGURACIÓN
 # ==============================================================================
 CONFIG = {
-    "env_name": "Humanoid-v4",
+    "env_name": "Humanoid-v5",           # antes v4 (daba el bonus de "sano" aun caído)
     "total_steps": 1000000,
     "start_steps": 10_000,
     "batch_size": 256,
@@ -25,6 +25,7 @@ CONFIG = {
     "tau": 0.005,
     "hidden_dim": [400, 300],
     "save_freq": 100_000,
+    "max_grad_norm": 10.0,               # antes 0.5: frenaba al crítico (valores Q de miles)
     "log_dir": "./logs_sac_propio",
     "model_dir": "./models_sac_propio"
 }
@@ -132,13 +133,14 @@ class SACAgent:
         action, _, _ = self.policy.sample(state)
         return action.detach().cpu().numpy().flatten()
 
-    def update(self, memory):
+    def update(self, memory, normalize):
+        """normalize: normaliza las observaciones crudas del buffer con las estadísticas actuales."""
         state, action, reward, next_state, mask = memory.sample(CONFIG["batch_size"])
         
-        state = torch.FloatTensor(state).to(device)
+        state = torch.FloatTensor(normalize(state)).to(device)
         action = torch.FloatTensor(action).to(device)
         reward = torch.FloatTensor(reward).to(device).unsqueeze(1)
-        next_state = torch.FloatTensor(next_state).to(device)
+        next_state = torch.FloatTensor(normalize(next_state)).to(device)
         mask = torch.FloatTensor(mask).to(device).unsqueeze(1)
 
         with torch.no_grad():
@@ -151,7 +153,7 @@ class SACAgent:
         q_loss = F.mse_loss(curr_q1, target_q) + F.mse_loss(curr_q2, target_q)
         self.critic_opt.zero_grad()
         q_loss.backward()
-        nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
+        nn.utils.clip_grad_norm_(self.critic.parameters(), CONFIG["max_grad_norm"])
         self.critic_opt.step()
 
         pi, log_pi, _ = self.policy.sample(state)
@@ -161,7 +163,7 @@ class SACAgent:
         
         self.policy_opt.zero_grad()
         policy_loss.backward()
-        nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
+        nn.utils.clip_grad_norm_(self.policy.parameters(), CONFIG["max_grad_norm"])
         self.policy_opt.step()
 
         alpha_loss = -(self.log_alpha * (log_pi + self.target_entropy).detach()).mean()
@@ -195,81 +197,102 @@ def load_latest(env):
 # ==============================================================================
 # 5. ENTRENAMIENTO CON REINICIO (RESUME)
 # ==============================================================================
-if __name__ == "__main__":
+def save_checkpoint(agent, env, step):
+    d = CONFIG["model_dir"]
+    torch.save(agent.policy.state_dict(), f"{d}/policy_{step}.pth")  # lo que usan visualize_sac.py y viento.py
+    torch.save({  # el resto, para reanudar sin perder el crítico ni la entropía
+        "critic": agent.critic.state_dict(),
+        "critic_target": agent.critic_target.state_dict(),
+        "log_alpha": agent.log_alpha.detach().clone(),
+        "critic_opt": agent.critic_opt.state_dict(),
+        "policy_opt": agent.policy_opt.state_dict(),
+        "alpha_opt": agent.alpha_opt.state_dict(),
+    }, f"{d}/train_state_{step}.pth")
+    env.save(f"{d}/vec_normalize_{step}.pkl")
+    print(f"\n💾 Checkpoint guardado en paso {step}")
+
+
+def train():
     print(f"🚀 Iniciando/Reiniciando entrenamiento en {device}")
     os.makedirs(CONFIG["model_dir"], exist_ok=True)
     os.makedirs(CONFIG["log_dir"], exist_ok=True)
-    
-    # Entorno inicial
-    raw_env = gym.make(CONFIG["env_name"])
-    env = DummyVecEnv([lambda: raw_env])
-    env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_obs=10.)
+
+    # Entorno inicial. norm_reward=False: el buffer guardaba recompensas normalizadas con
+    # estadísticas que van cambiando, y el crítico aprendía de valores inconsistentes.
+    env = DummyVecEnv([lambda: gym.make(CONFIG["env_name"])])
+    env = VecNormalize(env, norm_obs=True, norm_reward=False, clip_obs=10.)
 
     agent = SACAgent(env.observation_space.shape[0], env.action_space)
     memory = ReplayBuffer(CONFIG["buffer_size"])
     writer = SummaryWriter(CONFIG["log_dir"])
-    
+
     # --- LÓGICA DE REINICIO ---
     start_step = 0
-    # Buscamos el último checkpoint de política disponible
     policy_files = glob.glob(f"{CONFIG['model_dir']}/policy_*.pth")
-    
     if policy_files:
-        # Extraemos los números de los pasos de los nombres de archivos
-        steps = [int(f.split('_')[-1].split('.')[0]) for f in policy_files]
-        latest_step = max(steps)
-        
-        policy_path = f"{CONFIG['model_dir']}/policy_{latest_step}.pth"
-        vec_path = f"{CONFIG['model_dir']}/vec_normalize_{latest_step}.pkl"
-        
-        if os.path.exists(policy_path):
-            print(f"♻️ Cargando política desde paso {latest_step}...")
-            agent.policy.load_state_dict(torch.load(policy_path, map_location=device))
-            start_step = latest_step
-            
-        if os.path.exists(vec_path):
-            print(f"👓 Cargando normalización del entorno...")
-            env = VecNormalize.load(vec_path, env.venv)
-            env.training = True 
+        start_step = max(int(f.split('_')[-1].split('.')[0]) for f in policy_files)
+        d = CONFIG["model_dir"]
+        print(f"♻️ Reanudando desde paso {start_step}...")
+        agent.policy.load_state_dict(torch.load(f"{d}/policy_{start_step}.pth", map_location=device))
+
+        state_path = f"{d}/train_state_{start_step}.pth"
+        if os.path.exists(state_path):
+            st = torch.load(state_path, map_location=device)
+            agent.critic.load_state_dict(st["critic"])
+            agent.critic_target.load_state_dict(st["critic_target"])
+            agent.log_alpha.data.copy_(st["log_alpha"])
+            agent.critic_opt.load_state_dict(st["critic_opt"])
+            agent.policy_opt.load_state_dict(st["policy_opt"])
+            agent.alpha_opt.load_state_dict(st["alpha_opt"])
+        else:
+            print("⚠️ Checkpoint de una versión anterior (solo política): el crítico parte de cero.")
+
+        env = VecNormalize.load(f"{d}/vec_normalize_{start_step}.pkl", env.venv)
+        env.training = True
 
     obs = env.reset()
+    raw_obs = env.get_original_obs()[0]
     episode_reward = 0
-    
+
     for step in tqdm(range(start_step, CONFIG["total_steps"]), desc="Entrenando Humanoid", initial=start_step, total=CONFIG["total_steps"]):
-        
+
         if step < CONFIG["start_steps"] and start_step == 0:
-            action = env.action_space.sample().flatten() 
+            action = env.action_space.sample().flatten()
         else:
             action = agent.select_action(obs[0])
 
         next_obs, reward, done, info = env.step([action])
-        
-        mask = 0 if done[0] and not info[0].get("TimeLimit.truncated") else 1
-        memory.push(obs[0], action, reward[0], next_obs[0], mask)
-        
-        obs = next_obs
-        episode_reward += info[0].get('episode', {}).get('r', reward[0])
 
-        if len(memory) > CONFIG["batch_size"]:
-            q_l, p_l, alpha = agent.update(memory)
+        # El buffer guarda observaciones crudas y se normalizan al muestrear con las estadísticas
+        # actuales. Al terminar el episodio, next_obs ya es la del reinicio: la final viene en info.
+        raw_next = env.unnormalize_obs(info[0]["terminal_observation"]) if done[0] else env.get_original_obs()[0]
+        mask = 0 if done[0] and not info[0].get("TimeLimit.truncated") else 1
+        memory.push(raw_obs.astype(np.float32), action, reward[0], raw_next.astype(np.float32), mask)
+
+        obs = next_obs
+        raw_obs = env.get_original_obs()[0]
+        episode_reward += reward[0]
+
+        # se espera a tener start_steps muestras, también al reanudar (el buffer no se guarda)
+        if len(memory) >= CONFIG["start_steps"]:
+            q_l, p_l, alpha = agent.update(memory, env.normalize_obs)
             if step % 100 == 0:
                 writer.add_scalar("Loss/Critic", q_l, step)
                 writer.add_scalar("Loss/Policy", p_l, step)
                 writer.add_scalar("Stats/Alpha", alpha, step)
 
-        if done[0]:
+        if done[0]:  # DummyVecEnv ya reinició el ambiente
             writer.add_scalar("Rollout/Episode_Reward", episode_reward, step)
-            obs = env.reset()
             episode_reward = 0
 
         # Guardado periódico
-        if step > 0 and step % CONFIG["save_freq"] == 0:
-            save_path_policy = f"{CONFIG['model_dir']}/policy_{step}.pth"
-            save_path_vec = f"{CONFIG['model_dir']}/vec_normalize_{step}.pkl"
-            
-            torch.save(agent.policy.state_dict(), save_path_policy)
-            env.save(save_path_vec)
-            print(f"\n💾 Checkpoint guardado en paso {step}")
+        if step > start_step and step % CONFIG["save_freq"] == 0:
+            save_checkpoint(agent, env, step)
 
+    save_checkpoint(agent, env, CONFIG["total_steps"])
     writer.close()
     print("✅ Entrenamiento completado.")
+
+
+if __name__ == "__main__":
+    train()

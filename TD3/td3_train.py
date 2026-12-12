@@ -43,6 +43,32 @@ def mlp(sizes, activation=nn.ReLU, output_activation=nn.Identity):
     return nn.Sequential(*layers)
 
 
+class RunningNorm:
+    """Media y desviación estándar móviles de las observaciones (Welford).
+    El buffer guarda observaciones crudas y se normalizan al usarlas, con las estadísticas actuales,
+    para que las muestras viejas no queden con una normalización distinta a las nuevas."""
+    def __init__(self, dim, clip=10.0):
+        self.count = 0
+        self.mean = np.zeros(dim, dtype=np.float64)
+        self.m2 = np.zeros(dim, dtype=np.float64)
+        self.clip = clip
+
+    def update(self, x):
+        self.count += 1
+        d = x - self.mean
+        self.mean += d / self.count
+        self.m2 += d * (x - self.mean)
+
+    def __call__(self, x):
+        var = self.m2 / self.count if self.count > 1 else np.ones_like(self.m2)
+        return np.clip((x - self.mean) / np.sqrt(var + 1e-8), -self.clip, self.clip).astype(np.float32)
+
+    def state_dict(self):
+        return {"count": self.count, "mean": self.mean, "m2": self.m2}
+
+    def load_state_dict(self, d):
+        self.count, self.mean, self.m2 = d["count"], d["mean"].copy(), d["m2"].copy()
+
 
 # -----------------------------
 # Replay Buffer
@@ -68,13 +94,13 @@ class ReplayBuffer:
         self.ptr = (self.ptr + 1) % self.max_size
         self.size = min(self.size + 1, self.max_size)
 
-    def sample_batch(self, batch_size):
+    def sample_batch(self, batch_size, norm):
         idxs = np.random.randint(0, self.size, size=batch_size)
         return dict(
-            obs=torch.as_tensor(self.obs_buf[idxs], device=self.device),
+            obs=torch.as_tensor(norm(self.obs_buf[idxs]), device=self.device),
             act=torch.as_tensor(self.act_buf[idxs], device=self.device),
             rew=torch.as_tensor(self.rew_buf[idxs], device=self.device),
-            obs2=torch.as_tensor(self.obs2_buf[idxs], device=self.device),
+            obs2=torch.as_tensor(norm(self.obs2_buf[idxs]), device=self.device),
             done=torch.as_tensor(self.done_buf[idxs], device=self.device),
         )
 
@@ -114,26 +140,27 @@ class TD3Config:
     start_steps: int = 25_000
     replay_size: int = 1_000_000
 
-    # Updates (95% load)
+    # Updates: 1 actualización por paso del ambiente, en bloques de 50
     update_after: int = 25_000
-    update_every: int = 75          # antes 50
-    updates_per_block: int = 64     
-    batch_size: int = 256          
+    resume_warmup: int = 10_000     # al reanudar: pasos para rellenar el buffer antes de actualizar
+    update_every: int = 50          # antes 75
+    updates_per_block: int = 50     # antes 64
+    batch_size: int = 256
 
     gamma: float = 0.99
     tau: float = 0.005
     policy_delay: int = 2
 
     # Behavior noise (exploración)
-    act_noise: float = 0.05
+    act_noise: float = 0.1          # antes 0.05
 
     # Target policy smoothing
     target_noise: float = 0.2
     noise_clip: float = 0.5
 
     # Optim
-    pi_lr: float = 1e-3
-    q_lr: float = 1e-3
+    pi_lr: float = 3e-4             # antes 1e-3
+    q_lr: float = 3e-4              # antes 1e-3
 
     # Logging / saving
     run_name: str = "TD3_run"
@@ -149,9 +176,9 @@ class TD3Config:
     window_episodes: int = 20
     print_episode_every: int = 200
 
-    # Stage (balance shaping)
-    stage: str = "balance"          # balance | walk
-    ignore_env_reward: bool = True
+    # Stage: env = recompensa original del ambiente (línea base) | balance | walk
+    stage: str = "env"
+    ignore_env_reward: bool = False
 
     # Balance shaping parameters
     h_ref: float = 0.95
@@ -161,7 +188,6 @@ class TD3Config:
     pitch_fall: float = 0.35         # antes 20 grados
     survival_bonus: float = 1.0
     fall_penalty: float = 10.0
-    fall_grace_steps: int = 360 #antes 25
 
     w_h: float = 1.0
     w_up: float = 2.0
@@ -181,8 +207,6 @@ class TD3Config:
     w_smooth: float = 0.01     #antes 0.5  # penalizar cambios bruscos
 
     w_yaw: float = 0.05           # penalizar giros
-    z_terminate_walk: float = 0.50 #antes 0.80 0.7
-    upright_min_walk: float = 0.18 # antes 0.65 # antes 0.55 , 035    
     progress_coef: float = 3.0
 
 # -----------------------------
@@ -248,7 +272,7 @@ class BalanceShapingWrapper(gym.Wrapper):
         pitch_fall = abs(pitch) > self.cfg.pitch_fall
         early_fall = (z < self.cfg.z_terminate) or (up_dot < self.cfg.upright_min) or pitch_fall
 
-        if early_fall and not terminated:
+        if early_fall or terminated:  # terminated: el ambiente detectó la caída (healthy_z_range)
             terminated = True
             shaped_r -= self.cfg.fall_penalty
 
@@ -273,8 +297,6 @@ class WalkShapingWrapper(gym.Wrapper):
         self.cfg = cfg
         self.prev_act = None
         self.prev_x = None
-        self.bad_steps = 0
-        self.step_timer = 0
         self.left_foot_geoms = []
         self.right_foot_geoms = []
         self.floor_geoms = []
@@ -321,8 +343,6 @@ class WalkShapingWrapper(gym.Wrapper):
 
     def reset(self, **kwargs):
         self.prev_act = None
-        self.bad_steps = 0
-        self.step_timer = 0
         obs, info = self.env.reset(**kwargs)
 
         if not hasattr(self, "_contact_ready"):
@@ -345,7 +365,6 @@ class WalkShapingWrapper(gym.Wrapper):
         try:
             qpos = self.unwrapped.data.qpos
             qvel = self.unwrapped.data.qvel
-            vz = float(qvel[2])
 
             data = self.unwrapped.data
             left_contact = False
@@ -390,7 +409,6 @@ class WalkShapingWrapper(gym.Wrapper):
 
         except Exception:
             x = z = up_dot = pitch = vx = vy = v_lat = ang_rate = yaw_rate = 0.0
-            vz = 0.0
             hop_pen = 0.0
             left_contact = False
             right_contact = False
@@ -496,37 +514,16 @@ class WalkShapingWrapper(gym.Wrapper):
             - no_switch_penalty
         )
 
-        step_phase = (z > 0.95) or (abs(vz) > 0.25)   # umbrales suaves
-
-        if step_phase and not contact_simple:
-            self.step_timer += 1
-        elif contact_simple:
-            self.step_timer = 0
-        else:
-            self.step_timer = max(0, self.step_timer - 1)
-
-        early_fall = (z < self.cfg.z_terminate_walk) or (up_dot < self.cfg.upright_min_walk)
-
-        # durante fase de paso o contacto, NO contamos caida
-        if early_fall and not (step_phase or contact_simple):
-            self.bad_steps += 1
-        else:
-            self.bad_steps = 0
-            
-        if self.bad_steps >= self.cfg.fall_grace_steps and not terminated:
-            terminated = True
+        # la caída la detecta el ambiente (torso fuera de healthy_z_range) y termina el episodio
+        if terminated:
             reward -= self.cfg.fall_penalty
 
-        if self.step_timer > 450 and not contact_simple:
-            reward -= 1.0
-       
         info = dict(info)
         info.update({
             "dbg/support": support,
             "dbg/left_contact": left_contact,
             "dbg/right_contact": right_contact,
             "dbg/same_support_steps": self.same_support_steps,
-            "dbg/bad_steps": self.bad_steps,
         })
 
         return obs, float(reward), terminated, truncated, info
@@ -542,7 +539,7 @@ def polyak_update(net, net_targ, tau):
 
 
 @torch.no_grad()
-def eval_policy(env_fn, actor, device, episodes=5, render=False):
+def eval_policy(env_fn, actor, norm, device, episodes=5, render=False):
     returns, lengths = [], []
     for _ in range(episodes):
         env = env_fn(render_mode="human" if render else None)
@@ -550,7 +547,7 @@ def eval_policy(env_fn, actor, device, episodes=5, render=False):
         done = False
         ep_ret, ep_len = 0.0, 0
         while not done:
-            obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+            obs_t = torch.as_tensor(norm(obs), device=device).unsqueeze(0)
             act = actor(obs_t).cpu().numpy()[0]
             obs, r, terminated, truncated, _ = env.step(act)
             done = terminated or truncated
@@ -566,10 +563,8 @@ def eval_policy(env_fn, actor, device, episodes=5, render=False):
 
 def make_env_fn(cfg: TD3Config):
     def _make(render_mode=None):
-        try:
-            env = gym.make(cfg.env_id, render_mode=render_mode, terminate_when_unhealthy=False)
-        except TypeError:
-            env = gym.make(cfg.env_id, render_mode=render_mode)
+        # terminación normal: el episodio acaba cuando el torso sale de healthy_z_range (cae)
+        env = gym.make(cfg.env_id, render_mode=render_mode)
 
         if cfg.stage == "balance":
             env = BalanceShapingWrapper(env, cfg)
@@ -585,12 +580,15 @@ def make_env_fn(cfg: TD3Config):
 # -----------------------------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run_name", type=str, default="TD3_stage1_balance_v1")
+    ap.add_argument("--run_name", type=str, default="TD3_base")
     ap.add_argument("--env_id", type=str, default="Humanoid-v5")
     ap.add_argument("--total_steps", type=int, default=5_000_000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", type=str, default="auto")
-    ap.add_argument("--stage", type=str, default="walk", choices=["balance", "walk"])
+    ap.add_argument("--stage", type=str, default="env", choices=["env", "balance", "walk"],
+                    help="env: recompensa original del ambiente (línea base); balance/walk: recompensa modificada")
+    ap.add_argument("--ignore_env_reward", action="store_true",
+                    help="En balance/walk, usar solo la recompensa modificada, sin la del ambiente")
     ap.add_argument("--render_eval", action="store_true")
     ap.add_argument("--eval_every", type=int, default=100_000)
     ap.add_argument("--save_every", type=int, default=200_000)
@@ -615,8 +613,8 @@ def main():
     env_id=args.env_id,
     total_steps=args.total_steps,
     seed=args.seed,
-    stage="walk",                  # alternar segun stage antes balance
-    ignore_env_reward=False,        
+    stage=args.stage,
+    ignore_env_reward=bool(args.ignore_env_reward),
     render_eval=bool(args.render_eval),
     device=args.device,
     eval_every=int(args.eval_every),
@@ -665,6 +663,7 @@ def main():
     q2_opt = optim.Adam(critic2.parameters(), lr=cfg.q_lr)
 
     rb = ReplayBuffer(obs_dim, act_dim, cfg.replay_size, device=device)
+    norm = RunningNorm(obs_dim)
 
     # ---- Resume support ----
     start_step = 0
@@ -673,7 +672,9 @@ def main():
         if not ckpt_path.exists():
             raise FileNotFoundError(f"No existe checkpoint: {ckpt_path}")
 
-        ckpt = torch.load(str(ckpt_path), map_location=device)
+        ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+        if "obs_norm" not in ckpt:
+            raise ValueError(f"{ckpt_path} es anterior a la normalización de observaciones; entrena desde cero.")
 
         actor.load_state_dict(ckpt["actor"])
         critic1.load_state_dict(ckpt["critic1"])
@@ -681,15 +682,21 @@ def main():
         actor_targ.load_state_dict(ckpt["actor_targ"])
         critic1_targ.load_state_dict(ckpt["critic1_targ"])
         critic2_targ.load_state_dict(ckpt["critic2_targ"])
+        pi_opt.load_state_dict(ckpt["pi_opt"])
+        q1_opt.load_state_dict(ckpt["q1_opt"])
+        q2_opt.load_state_dict(ckpt["q2_opt"])
+        norm.load_state_dict(ckpt["obs_norm"])
 
         start_step = int(ckpt.get("step", 0))
         print(f"[Resume] Cargado checkpoint {ckpt_path} (step={start_step:,})")
 
-        # al reanudar: sin fase random ni espera de update_after
+        # al reanudar: sin acciones aleatorias, pero el buffer (que no se guarda) se rellena
+        # con la política actual antes de volver a actualizar
         cfg.start_steps = 0
-        cfg.update_after = 0
+        cfg.update_after = start_step + cfg.resume_warmup
 
     obs, _ = env.reset(seed=cfg.seed)
+    norm.update(obs)
 
     ep_ret = 0.0
     ep_len = 0
@@ -741,8 +748,8 @@ def main():
         last_print_t = now
         last_print_step = step
 
-    def save_checkpoint(step: int):
-        ckpt = ckpt_dir / f"td3_step_{step}.pt"
+    def save_checkpoint(step: int, path=None):
+        ckpt = path or ckpt_dir / f"td3_step_{step}.pt"
         torch.save({
             "actor": actor.state_dict(),
             "critic1": critic1.state_dict(),
@@ -750,6 +757,10 @@ def main():
             "actor_targ": actor_targ.state_dict(),
             "critic1_targ": critic1_targ.state_dict(),
             "critic2_targ": critic2_targ.state_dict(),
+            "pi_opt": pi_opt.state_dict(),
+            "q1_opt": q1_opt.state_dict(),
+            "q2_opt": q2_opt.state_dict(),
+            "obs_norm": norm.state_dict(),
             "cfg": cfg.__dict__,
             "step": step,
         }, ckpt)
@@ -762,15 +773,17 @@ def main():
                 act = env.action_space.sample()
             else:
                 with torch.no_grad():
-                    obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+                    obs_t = torch.as_tensor(norm(obs), device=device).unsqueeze(0)
                     act = actor(obs_t).cpu().numpy()[0]
                 act += cfg.act_noise * act_limit * np.random.randn(act_dim)
                 act = np.clip(act, -act_limit, act_limit)
 
             obs2, rew, terminated, truncated, info = env.step(act)
             done = terminated or truncated
+            norm.update(obs2)
 
-            rb.store(obs, act, rew, obs2, float(done))
+            # solo una caída corta el bootstrap; llegar al límite de tiempo (truncated) no
+            rb.store(obs, act, rew, obs2, float(terminated))
 
             obs = obs2
             ep_ret += float(rew)
@@ -791,6 +804,7 @@ def main():
                 ep_ret = 0.0
                 ep_len = 0
                 obs, _ = env.reset()
+                norm.update(obs)
 
             # --- updates ---
             if t >= cfg.update_after and (t % cfg.update_every == 0) and rb.size >= cfg.batch_size:
@@ -799,7 +813,7 @@ def main():
                 pi_loss = None
 
                 for j in range(cfg.updates_per_block):
-                    batch = rb.sample_batch(cfg.batch_size)
+                    batch = rb.sample_batch(cfg.batch_size, norm)
                     o, a, r, o2, d = batch["obs"], batch["act"], batch["rew"], batch["obs2"], batch["done"]
 
                     with torch.no_grad():
@@ -848,7 +862,7 @@ def main():
             # --- eval ---
             if cfg.eval_every > 0 and (t % cfg.eval_every == 0):
                 mean_ret, mean_len = eval_policy(
-                    env_fn, actor, device, episodes=cfg.eval_episodes, render=cfg.render_eval
+                    env_fn, actor, norm, device, episodes=cfg.eval_episodes, render=cfg.render_eval
                 )
                 log_scalar("eval/mean_return", mean_ret, t)
                 log_scalar("eval/mean_length", mean_len, t)
@@ -871,16 +885,7 @@ def main():
 
     # Final save
     final_path = run_dir / "td3_final.pt"
-    torch.save({
-        "actor": actor.state_dict(),
-        "critic1": critic1.state_dict(),
-        "critic2": critic2.state_dict(),
-        "actor_targ": actor_targ.state_dict(),
-        "critic1_targ": critic1_targ.state_dict(),
-        "critic2_targ": critic2_targ.state_dict(),
-        "cfg": cfg.__dict__,
-        "step": cfg.total_steps,
-    }, final_path)
+    save_checkpoint(cfg.total_steps, final_path)
     print(f"[Done] Saved final to {final_path}")
 
 

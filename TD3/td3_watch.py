@@ -2,14 +2,13 @@ import torch
 import gymnasium as gym
 import argparse
 from pathlib import Path
-from td3_train import Actor, make_env_fn, TD3Config
+from td3_train import Actor, make_env_fn, TD3Config, RunningNorm
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run_dir", type=str, required=True)
     ap.add_argument("--target_steps", type=int, required=True)
     ap.add_argument("--episodes", type=int, default=3)
-    ap.add_argument("--env_id", type=str, default="Humanoid-v5")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -20,9 +19,11 @@ def main():
 
     ckpt = min(ckpts, key=lambda p: abs(step_from_name(p) - args.target_steps))
     print(f"[Info] usando {ckpt.name}")
+    data = torch.load(ckpt, map_location="cpu", weights_only=False)
 
-    cfg = TD3Config(env_id=args.env_id)
-    print("[Watch] stage =", cfg.stage, "| ignore_env_reward =", cfg.ignore_env_reward)
+    # mismo ambiente y recompensa con que se entrenó (se ignoran campos de versiones anteriores)
+    cfg = TD3Config(**{k: v for k, v in data["cfg"].items() if k in TD3Config.__dataclass_fields__})
+    print("[Watch] env =", cfg.env_id, "| stage =", cfg.stage, "| ignore_env_reward =", cfg.ignore_env_reward)
     env_fn = make_env_fn(cfg)
 
     env = env_fn(render_mode="human")
@@ -31,9 +32,14 @@ def main():
     act_limit = float(env.action_space.high[0])
 
     actor = Actor(obs_dim, act_dim, act_limit)
-    data = torch.load(ckpt, map_location="cpu")
     actor.load_state_dict(data["actor"])
     actor.eval()
+
+    if "obs_norm" in data:
+        norm = RunningNorm(obs_dim)
+        norm.load_state_dict(data["obs_norm"])
+    else:  # checkpoints anteriores a la normalización: observaciones crudas
+        norm = lambda o: o
 
     for ep in range(args.episodes):
         obs, _ = env.reset()
@@ -42,7 +48,7 @@ def main():
 
         while not done:
             with torch.no_grad():
-                act = actor(torch.tensor(obs).float().unsqueeze(0)).numpy()[0]
+                act = actor(torch.as_tensor(norm(obs), dtype=torch.float32).unsqueeze(0)).numpy()[0]
             obs, r, terminated, truncated, _ = env.step(act)
             done = terminated or truncated
             ep_ret += r

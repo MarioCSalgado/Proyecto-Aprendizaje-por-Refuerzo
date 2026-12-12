@@ -47,6 +47,7 @@ La presentación completa, con las curvas de entrenamiento, está en [`AgenteHum
 │   └── td3_watch.py                  visualización de un checkpoint
 ├── Videos/                           ejecuciones de los agentes
 ├── requirements.txt                  dependencias
+├── kaggle_entrenamiento.ipynb        notebook para entrenar en Kaggle (clona el repo, entrena y reanuda)
 └── AgenteHumanoideEnMujocoFinal_.pdf presentación final
 ```
 

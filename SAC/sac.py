@@ -31,10 +31,6 @@ CONFIG = {
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Aseguramos que las carpetas existan ANTES de empezar
-os.makedirs(CONFIG["model_dir"], exist_ok=True)
-os.makedirs(CONFIG["log_dir"], exist_ok=True)
-
 # ==============================================================================
 # 2. REDES NEURONALES 
 # ==============================================================================
@@ -178,11 +174,31 @@ class SACAgent:
 
         return q_loss.item(), policy_loss.item(), torch.exp(self.log_alpha).item()
 
+
+def load_latest(env):
+    """Carga el último checkpoint de CONFIG['model_dir'] para evaluar (lo usan visualize_sac.py y viento.py).
+    Recibe un DummyVecEnv y devuelve (env normalizado, política, paso)."""
+    files = glob.glob(f"{CONFIG['model_dir']}/policy_*.pth")
+    if not files:
+        raise FileNotFoundError(f"No hay policy_*.pth en {CONFIG['model_dir']}. Entrena primero con sac.py.")
+    step = max(int(f.split('_')[-1].split('.')[0]) for f in files)
+
+    env = VecNormalize.load(f"{CONFIG['model_dir']}/vec_normalize_{step}.pkl", env)
+    env.training = False
+    env.norm_reward = False
+
+    policy = GaussianPolicy(env.observation_space.shape[0], env.action_space.shape[0], env.action_space).to(device)
+    policy.load_state_dict(torch.load(f"{CONFIG['model_dir']}/policy_{step}.pth", map_location=device))
+    policy.eval()
+    return env, policy, step
+
 # ==============================================================================
 # 5. ENTRENAMIENTO CON REINICIO (RESUME)
 # ==============================================================================
 if __name__ == "__main__":
     print(f"🚀 Iniciando/Reiniciando entrenamiento en {device}")
+    os.makedirs(CONFIG["model_dir"], exist_ok=True)
+    os.makedirs(CONFIG["log_dir"], exist_ok=True)
     
     # Entorno inicial
     raw_env = gym.make(CONFIG["env_name"])

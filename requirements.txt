@@ -1,4 +1,4 @@
-gymnasium[mujoco]
+gymnasium[mujoco]>=1.1
 mujoco
 torch
 numpy

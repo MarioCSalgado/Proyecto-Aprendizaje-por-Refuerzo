@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from gymnasium import Wrapper
+from gymnasium.wrappers.utils import RunningMeanStd
 from torch.distributions.normal import Normal
 from torch.utils.tensorboard import SummaryWriter
 from dataclasses import asdict 
@@ -382,7 +383,9 @@ class PPOAgent:
         self.cfg = cfg
         self.device = torch.device(cfg.device)
 
-        # Crear ambientes vectorizados
+        # Crear ambientes vectorizados.
+        # SAME_STEP: el reinicio ocurre en el mismo paso del fin del episodio. Con el modo por defecto
+        # de gymnasium 1.x (NEXT_STEP) el paso siguiente es basura (acción ignorada, reward 0, sin done).
         self.envs = gym.vector.AsyncVectorEnv([
             self.make_env(
                 cfg.env_id, 
@@ -393,7 +396,7 @@ class PPOAgent:
                 difficulty=getattr(cfg, 'difficulty', 'medium')
             )
             for i in range(cfg.n_envs)
-        ])
+        ], autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
         assert isinstance(self.envs.single_action_space, gym.spaces.Box), "Este ejemplo asume acción continua."
         obs_dim = self.envs.single_observation_space.shape[0]
         act_dim = self.envs.single_action_space.shape[0]
@@ -435,6 +438,10 @@ class PPOAgent:
         )
 
         self.global_steps = 0
+        self.obs_rms = RunningMeanStd(shape=(obs_dim,))
+        self.raw_obs = None  # última observación cruda de cada ambiente (persiste entre rollouts)
+        self.ep_len = np.zeros(cfg.n_envs, dtype=np.int64)
+        self.ep_ret = np.zeros(cfg.n_envs, dtype=np.float64)
         run_name = f"{cfg.env_id}"
         if getattr(cfg, 'use_modified_env', False):
             run_name += f"_modified_{cfg.difficulty}"
@@ -445,16 +452,24 @@ class PPOAgent:
         torch.manual_seed(cfg.seed)
         np.random.seed(cfg.seed)
 
+    def _norm(self, x):
+        """Normaliza observaciones crudas con las estadísticas móviles (se guardan en el checkpoint)."""
+        if self.obs_rms is None:  # modelo antiguo, entrenado sin normalizar
+            return np.asarray(x, dtype=np.float32)
+        return np.clip((x - self.obs_rms.mean) / np.sqrt(self.obs_rms.var + 1e-8), -10, 10).astype(np.float32)
+
     def collect_rollout(self):
         cfg = self.cfg
         device = self.device
         ep_logs = []
 
-        obs, infos = self.envs.reset()
-        obs = torch.as_tensor(obs, dtype=torch.float32, device=device)
+        # los ambientes siguen donde quedaron: antes se reiniciaban en cada rollout y se cortaban episodios
+        if self.raw_obs is None:
+            self.raw_obs, _ = self.envs.reset(seed=cfg.seed)
+            self.obs_rms.update(self.raw_obs)
+        obs = torch.as_tensor(self._norm(self.raw_obs), device=device)
 
-        ep_len = torch.zeros(cfg.n_envs, dtype=torch.int32, device=device)
-        ep_ret = torch.zeros(cfg.n_envs, dtype=torch.float32, device=device)
+        ep_len, ep_ret = self.ep_len, self.ep_ret
 
         self.buffer.ptr = 0
 
@@ -467,15 +482,24 @@ class PPOAgent:
             actions_np = actions.cpu().numpy()
             next_obs, rewards, terminated, truncated, infos = self.envs.step(actions_np)
             dones = np.logical_or(terminated, truncated).astype(np.float32)
+            self.obs_rms.update(next_obs)
 
-            if hasattr(self, 'global_steps'):
-                for i in range(cfg.n_envs):
-                    ep_len[i] += 1
-                    ep_ret[i] += rewards[i]
-                    if dones[i] > 0.5:
-                        ep_logs.append((int(self.global_steps + steps*cfg.n_envs + i), float(ep_ret[i].item()), int(ep_len[i].item())))
-                        ep_len[i] = 0
-                        ep_ret[i] = 0.0
+            for i in range(cfg.n_envs):
+                ep_len[i] += 1
+                ep_ret[i] += rewards[i]
+                if dones[i] > 0.5:
+                    ep_logs.append((int(self.global_steps + steps*cfg.n_envs + i), float(ep_ret[i]), int(ep_len[i])))
+                    ep_len[i] = 0
+                    ep_ret[i] = 0.0
+
+            # límite de tiempo (truncated) no es una caída: se suma el valor del estado final
+            rewards = np.asarray(rewards, dtype=np.float32).copy()
+            trunc_only = np.logical_and(truncated, np.logical_not(terminated))
+            if trunc_only.any():
+                final = self._norm(np.stack(infos["final_obs"][trunc_only]))
+                with torch.no_grad():
+                    v_final = self.model.critic_value(torch.as_tensor(final, device=device)).squeeze(-1)
+                rewards[trunc_only] += cfg.gamma * v_final.cpu().numpy()
 
             self.buffer.add_batch(
                 obs=obs,
@@ -486,7 +510,8 @@ class PPOAgent:
                 values=value,
             )
 
-            obs = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
+            self.raw_obs = next_obs
+            obs = torch.as_tensor(self._norm(next_obs), device=device)
             steps += 1
 
         with torch.no_grad():
@@ -533,7 +558,7 @@ class PPOAgent:
                 approx_kl = (logp_old_b - new_logp_b).mean().item()
                 approx_kl_all.append(approx_kl)
 
-            if np.mean(approx_kl_all[-(len(self.buffer.obs) // cfg.minibatch_size + 1):]) > cfg.target_kl:
+            if np.mean(approx_kl_all[-(self.buffer.T * self.buffer.N // cfg.minibatch_size + 1):]) > cfg.target_kl:
                 break
         
         self.writer.add_scalar('losses/policy_loss', policy_loss.item(), global_step)
@@ -553,12 +578,28 @@ class PPOAgent:
             os.makedirs(dirpath, exist_ok=True)
         torch.save({
             'model_state': self.model.state_dict(),
+            'obs_rms': self._obs_rms_state(),
             'config': asdict(self.cfg)
         }, path)
     
     def load_model(self, path):
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(checkpoint['model_state'])
+        self._load_obs_rms(checkpoint)
+
+    def _obs_rms_state(self):
+        if self.obs_rms is None:
+            return None
+        return {'mean': self.obs_rms.mean, 'var': self.obs_rms.var, 'count': self.obs_rms.count}
+
+    def _load_obs_rms(self, checkpoint):
+        st = checkpoint.get('obs_rms')
+        if st is None:
+            print(" Modelo sin estadísticas de normalización (versión anterior): se usan observaciones crudas")
+            self.obs_rms = None
+        else:
+            self.obs_rms = RunningMeanStd(shape=st['mean'].shape)
+            self.obs_rms.mean, self.obs_rms.var, self.obs_rms.count = st['mean'], st['var'], st['count']
     
     @torch.no_grad()
     def evaluate(self, episodes=5, render=True, use_modified_env=False, difficulty='medium'):
@@ -589,7 +630,7 @@ class PPOAgent:
             steps = 0
             
             while not done:
-                obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=self.device)
+                obs_tensor = torch.as_tensor(self._norm(obs), device=self.device)
                 with torch.no_grad():
                     action = self.model.actor(obs_tensor.unsqueeze(0))
                     action = torch.tanh(action) * self.model.action_scale + self.model.action_bias
@@ -620,6 +661,8 @@ class PPOAgent:
             'model_state': self.model.state_dict(),
             'optimizer_state': self.optimizer.state_dict(),
             'global_steps': global_steps,
+            'obs_rms': self._obs_rms_state(),
+            'scheduler_state': self.scheduler.state_dict() if self.scheduler else None,
             'config': asdict(self.cfg),
             'rng_states': {
                 'torch': torch.get_rng_state(),
@@ -638,10 +681,14 @@ class PPOAgent:
         if not os.path.exists(path):
             raise FileNotFoundError(f"No se encontró checkpoint en: {path}")
         
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         
         self.model.load_state_dict(checkpoint['model_state'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state'])
+        self._load_obs_rms(checkpoint)
+        # sin esto, al reanudar el learning rate volvía a empezar (warmup y coseno desde cero)
+        if self.scheduler and checkpoint.get('scheduler_state'):
+            self.scheduler.load_state_dict(checkpoint['scheduler_state'])
         
         if 'rng_states' in checkpoint:
             torch.set_rng_state(checkpoint['rng_states']['torch'])
@@ -669,6 +716,9 @@ class PPOAgent:
             global_steps = 0
             print(f" Iniciando entrenamiento desde cero")
         
+        if self.obs_rms is None:
+            raise ValueError("Este modelo es anterior a la normalización de observaciones; entrena desde cero.")
+
         start = time.time()
         steps_per_rollout = cfg.rollout_steps * cfg.n_envs
         
@@ -738,7 +788,7 @@ def list_checkpoints(checkpoint_dir="checkpoints"):
         if fname.endswith('.pt'):
             path = os.path.join(checkpoint_dir, fname)
             try:
-                ckpt = torch.load(path, map_location='cpu')
+                ckpt = torch.load(path, map_location='cpu', weights_only=False)
                 checkpoints.append({
                     'path': path,
                     'filename': fname,
@@ -811,7 +861,7 @@ if __name__ == "__main__":
     class PPOConfig:
         env_id: str = "Humanoid-v5"
         total_timesteps: int = 10_000_000
-        rollout_steps: int = 2048
+        rollout_steps: int = 512              # por ambiente: 512 x 4 = 2048 muestras por actualización, como antes
         update_epochs: int = 10
         minibatch_size: int = 256
         ent_coef: float = 0.01
@@ -822,7 +872,7 @@ if __name__ == "__main__":
         lr: float = 1e-4
         hidden: int = 512
         max_grad_norm: float = 1.0
-        n_envs: int = 1
+        n_envs: int = 4                       # antes 1; 4 = núcleos de CPU de Kaggle
         seed: int = 42
         reward_scaling: float = 0.01
         gamma: float = 0.995
@@ -890,7 +940,7 @@ if __name__ == "__main__":
             
         elif latest_checkpoint:
             print(f" Se encontró checkpoint: {latest_checkpoint}")
-            ckpt_info = torch.load(latest_checkpoint, map_location='cpu')
+            ckpt_info = torch.load(latest_checkpoint, map_location='cpu', weights_only=False)
             steps = ckpt_info.get('global_steps', 0)
             print(f"  Pasos: {steps:,} / {cfg.total_timesteps:,}")
             
@@ -946,7 +996,7 @@ if __name__ == "__main__":
             print(f" ERROR: No existe: {checkpoint_path}")
             exit(1)
         
-        ckpt_info = torch.load(checkpoint_path, map_location='cpu')
+        ckpt_info = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
         steps = ckpt_info.get('global_steps', 0)
         print(f" Checkpoint: {checkpoint_path}")
         print(f" Pasos completados: {steps:,} / {cfg.total_timesteps:,}")

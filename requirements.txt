@@ -1,0 +1,7 @@
+gymnasium[mujoco]
+mujoco
+torch
+numpy
+tensorboard
+stable-baselines3
+tqdm

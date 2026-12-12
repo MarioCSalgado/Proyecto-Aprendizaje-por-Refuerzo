@@ -46,17 +46,21 @@ La presentación completa, con las curvas de entrenamiento, está en [`AgenteHum
 │   ├── td3_train.py                  entrenamiento de TD3 (etapas balance y walk)
 │   └── td3_watch.py                  visualización de un checkpoint
 ├── Videos/                           ejecuciones de los agentes
+├── requirements.txt                  dependencias
 └── AgenteHumanoideEnMujocoFinal_.pdf presentación final
 ```
 
 ## Cómo correrlo
 
 ```bash
-pip install "gymnasium[mujoco]" torch stable-baselines3 tensorboard tqdm
+pip install -r requirements.txt
 ```
+
+Cada script se ejecuta desde su carpeta: `td3_watch.py` importa `td3_train.py`, `visualize_sac.py` y `viento.py` importan `sac.py`, y los modelos se guardan con rutas relativas.
 
 **PPO**
 ```bash
+cd PPO
 python ppo_funcional_vectorized.py --mode train                                  # entrenar desde cero
 python ppo_funcional_vectorized.py --mode resume                                 # continuar desde un checkpoint
 python ppo_funcional_vectorized.py --mode eval                                   # evaluar
@@ -65,6 +69,7 @@ python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium     
 
 **SAC**
 ```bash
+cd SAC
 python sac.py              # entrenar
 python visualize_sac.py    # ver el último modelo entrenado
 python viento.py           # evaluar con viento sobre el torso
@@ -72,6 +77,7 @@ python viento.py           # evaluar con viento sobre el torso
 
 **TD3**
 ```bash
+cd TD3
 python td3_train.py --run_name TD3_stage1_balance --stage balance    # etapa 1: equilibrio
 python td3_train.py --run_name TD3_stage2_walk --stage walk          # etapa 2: caminata
 python td3_train.py --run_name TD3_stage2_walk --stage walk \

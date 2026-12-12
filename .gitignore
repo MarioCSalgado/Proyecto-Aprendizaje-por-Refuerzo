@@ -1,0 +1,17 @@
+# Salidas de entrenamiento (logs, checkpoints, modelos)
+runs/
+runs_td3/
+logs_sac_propio/
+models_sac_propio/
+models_sac_humanoid_pro/
+checkpoints/
+*.pt
+*.pth
+*.pkl
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+mujoco_env/

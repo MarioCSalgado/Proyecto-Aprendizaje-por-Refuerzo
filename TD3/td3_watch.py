@@ -26,7 +26,7 @@ def main():
         ap.error("indica --target_steps o --best")
     data = torch.load(ckpt, map_location="cpu", weights_only=False)
     # .get: los checkpoints antiguos pueden no traer estos campos
-    print(f"[Info] usando {ckpt.name} (paso {data.get('step')}, mejor eval hasta ahí {data.get('best_return')})")
+    print(f"[Info] usando {ckpt.name} (paso {data.get('step')}, mejor eval (peor episodio) hasta ahí {data.get('best_return')})")
 
     # mismo ambiente y recompensa con que se entrenó (se ignoran campos de versiones anteriores)
     cfg = TD3Config(**{k: v for k, v in data["cfg"].items() if k in TD3Config.__dataclass_fields__})

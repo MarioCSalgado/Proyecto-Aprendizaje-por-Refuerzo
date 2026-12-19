@@ -198,7 +198,7 @@ class TD3Config:
     log_root: str = "runs_td3"
     save_every: int = 200_000
     eval_every: int = 100_000
-    eval_episodes: int = 5
+    eval_episodes: int = 10  # el mejor modelo se elige por el peor de estos episodios (como TD7)
     device: str = "auto"
     render_eval: bool = False
 
@@ -589,7 +589,7 @@ def eval_policy(env_fn, actor, norm, device, episodes=5, render=False):
         env.close()
         returns.append(ep_ret)
         lengths.append(ep_len)
-    return float(np.mean(returns)), float(np.mean(lengths))
+    return float(np.mean(returns)), float(np.mean(lengths)), float(np.min(returns))
 
 
 def make_env_fn(cfg: TD3Config):
@@ -703,7 +703,7 @@ def main():
 
     # ---- Resume support ----
     start_step = 0
-    best_return = float("-inf")  # mejor eval/mean_return; su modelo queda en td3_best.pt
+    best_return = float("-inf")  # mejor eval/min_return (peor episodio de la evaluación); su modelo queda en td3_best.pt
     best_path = run_dir / "td3_best.pt"
     if args.resume is not None:
         ckpt_path = Path(args.resume)
@@ -904,15 +904,17 @@ def main():
 
             # --- eval ---
             if cfg.eval_every > 0 and (t % cfg.eval_every == 0):
-                mean_ret, mean_len = eval_policy(
+                mean_ret, mean_len, min_ret = eval_policy(
                     env_fn, actor, norm, device, episodes=cfg.eval_episodes, render=cfg.render_eval
                 )
                 log_scalar("eval/mean_return", mean_ret, t)
                 log_scalar("eval/mean_length", mean_len, t)
-                print(f"\n[Eval] step={t:,} | mean_return={mean_ret:.2f} | mean_length={mean_len:.1f}")
-                # guarda el mejor modelo sin detener el entrenamiento: TD3 puede estancarse y mejorar después
-                if mean_ret > best_return:
-                    best_return = mean_ret
+                log_scalar("eval/min_return", min_ret, t)
+                print(f"\n[Eval] step={t:,} | mean_return={mean_ret:.2f} | min_return={min_ret:.2f} | mean_length={mean_len:.1f}")
+                # guarda el mejor modelo sin detener el entrenamiento: TD3 puede estancarse y mejorar después.
+                # Se compara el peor episodio, no el promedio: premia la política que no se cae (como TD7)
+                if min_ret > best_return:
+                    best_return = min_ret
                     save_checkpoint(t, best_path)
 
             # --- save ---

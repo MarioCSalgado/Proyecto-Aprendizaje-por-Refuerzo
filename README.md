@@ -86,6 +86,7 @@ python td3_train.py --run_name TD3_stage2_walk --stage walk          # etapa 2: 
 python td3_train.py --run_name TD3_stage2_walk --stage walk \
   --resume runs_td3/TD3_stage2_walk/checkpoints/td3_step_5000000.pt --total_steps 20000000
 python td3_watch.py --run_dir runs_td3/TD3_stage2_walk --target_steps 18000000 --episodes 3
+python td3_watch.py --run_dir runs_td3/TD3_base --best   # td3_best.pt: el modelo con la mejor evaluación
 ```
 
 ## Referencias

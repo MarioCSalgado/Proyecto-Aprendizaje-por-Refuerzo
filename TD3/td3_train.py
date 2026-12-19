@@ -703,6 +703,8 @@ def main():
 
     # ---- Resume support ----
     start_step = 0
+    best_return = float("-inf")  # mejor eval/mean_return; su modelo queda en td3_best.pt
+    best_path = run_dir / "td3_best.pt"
     if args.resume is not None:
         ckpt_path = Path(args.resume)
         if not ckpt_path.exists():
@@ -724,7 +726,10 @@ def main():
         norm.load_state_dict(ckpt["obs_norm"])
 
         start_step = int(ckpt.get("step", 0))
-        print(f"[Resume] Cargado checkpoint {ckpt_path} (step={start_step:,})")
+        best_return = ckpt.get("best_return", float("-inf"))  # los checkpoints anteriores no lo traen
+        if best_path.exists():  # td3_best.pt puede ser posterior al checkpoint (corrida cortada entre guardados)
+            best_return = max(best_return, torch.load(str(best_path), map_location="cpu", weights_only=False).get("best_return", float("-inf")))
+        print(f"[Resume] Cargado checkpoint {ckpt_path} (step={start_step:,}) | mejor eval={best_return:.1f}")
 
         # al reanudar: sin acciones aleatorias, pero el buffer (que no se guarda) se rellena
         # con la política actual antes de volver a actualizar
@@ -799,6 +804,7 @@ def main():
             "obs_norm": norm.state_dict(),
             "cfg": cfg.__dict__,
             "step": step,
+            "best_return": best_return,
         }, ckpt)
         print(f"\n[Save] {ckpt}")
 
@@ -904,6 +910,10 @@ def main():
                 log_scalar("eval/mean_return", mean_ret, t)
                 log_scalar("eval/mean_length", mean_len, t)
                 print(f"\n[Eval] step={t:,} | mean_return={mean_ret:.2f} | mean_length={mean_len:.1f}")
+                # guarda el mejor modelo sin detener el entrenamiento: TD3 puede estancarse y mejorar después
+                if mean_ret > best_return:
+                    best_return = mean_ret
+                    save_checkpoint(t, best_path)
 
             # --- save ---
             if cfg.save_every > 0 and (t % cfg.save_every == 0):

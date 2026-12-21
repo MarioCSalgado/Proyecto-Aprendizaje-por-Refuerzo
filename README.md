@@ -40,6 +40,7 @@ La presentación completa, con las curvas de entrenamiento, está en [`AgenteHum
 ├── PPO/ppo_funcional_vectorized.py   entrenamiento y evaluación de PPO (ambiente normal y modificado)
 ├── SAC/
 │   ├── sac.py                        entrenamiento de SAC
+│   ├── eval_sac.py                   evaluación de todos los checkpoints
 │   ├── visualize_sac.py              visualización del último modelo
 │   └── viento.py                     evaluación con viento sobre el torso
 ├── TD3/
@@ -57,7 +58,7 @@ La presentación completa, con las curvas de entrenamiento, está en [`AgenteHum
 pip install -r requirements.txt
 ```
 
-Cada script se ejecuta desde su carpeta: `td3_watch.py` importa `td3_train.py`, `visualize_sac.py` y `viento.py` importan `sac.py`, y los modelos se guardan con rutas relativas.
+Cada script se ejecuta desde su carpeta: `td3_watch.py` importa `td3_train.py`, `eval_sac.py`, `visualize_sac.py` y `viento.py` importan `sac.py`, y los modelos se guardan con rutas relativas.
 
 **PPO**
 ```bash
@@ -72,6 +73,7 @@ python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium     
 ```bash
 cd SAC
 python sac.py              # entrenar
+python eval_sac.py         # evaluar todos los checkpoints (10 episodios sin ruido) y elegir el mejor
 python visualize_sac.py    # ver el último modelo entrenado
 python viento.py           # evaluar con viento sobre el torso
 ```

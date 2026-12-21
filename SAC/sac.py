@@ -177,13 +177,15 @@ class SACAgent:
         return q_loss.item(), policy_loss.item(), torch.exp(self.log_alpha).item()
 
 
-def load_latest(env):
-    """Carga el último checkpoint de CONFIG['model_dir'] para evaluar (lo usan visualize_sac.py y viento.py).
+def load_latest(env, step=None):
+    """Carga el último checkpoint de CONFIG['model_dir'], o el del paso `step`, para evaluar
+    (lo usan visualize_sac.py, viento.py y eval_sac.py).
     Recibe un DummyVecEnv y devuelve (env normalizado, política, paso)."""
     files = glob.glob(f"{CONFIG['model_dir']}/policy_*.pth")
     if not files:
         raise FileNotFoundError(f"No hay policy_*.pth en {CONFIG['model_dir']}. Entrena primero con sac.py.")
-    step = max(int(f.split('_')[-1].split('.')[0]) for f in files)
+    if step is None:
+        step = max(int(f.split('_')[-1].split('.')[0]) for f in files)
 
     env = VecNormalize.load(f"{CONFIG['model_dir']}/vec_normalize_{step}.pkl", env)
     env.training = False

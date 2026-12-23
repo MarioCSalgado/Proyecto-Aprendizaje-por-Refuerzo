@@ -855,12 +855,18 @@ if __name__ == "__main__":
                        help='Dificultad del ambiente modificado')
     parser.add_argument('--no-render', action='store_true',
                        help='Desactivar visualización')
+    parser.add_argument('--env', type=str, default='modified', choices=['normal', 'modified'],
+                       help='Ambiente de entrenamiento: normal, o modified (viento y suelo resbaladizo)')
+    parser.add_argument('--total_steps', type=int, default=10_000_000,
+                       help='Pasos totales de entrenamiento')
     args = parser.parse_args()
+    if args.total_steps < 1:
+        parser.error('--total_steps debe ser al menos 1')
     
     @dataclass
     class PPOConfig:
         env_id: str = "Humanoid-v5"
-        total_timesteps: int = 10_000_000
+        total_timesteps: int = args.total_steps
         rollout_steps: int = 512              # por ambiente: 512 x 4 = 2048 muestras por actualización, como antes
         update_epochs: int = 10
         minibatch_size: int = 256
@@ -880,7 +886,7 @@ if __name__ == "__main__":
         log_interval: int = 1
         use_lr_scheduler: bool = True
         lr_warmup_updates: int = 10
-        use_modified_env: bool = True
+        use_modified_env: bool = args.env == 'modified'
         difficulty: str = 'medium'
         device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -1059,9 +1065,12 @@ python ppo_funcional_vectorized.py --mode eval
 
 ENTRENAMIENTO:
 ------------------
-# Desde cero
+# Desde cero (por defecto: ambiente modificado, 10 millones de pasos)
 python ppo_funcional_vectorized.py --mode train
 
-# Continuar desde checkpoint
+# Desde cero en el ambiente normal, 5 millones de pasos
+python ppo_funcional_vectorized.py --mode train --env normal --total_steps 5000000
+
+# Continuar desde checkpoint (con los mismos --env y --total_steps del entrenamiento)
 python ppo_funcional_vectorized.py --mode resume
 """

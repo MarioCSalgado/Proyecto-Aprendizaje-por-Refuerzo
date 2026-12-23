@@ -63,8 +63,9 @@ Cada script se ejecuta desde su carpeta: `td3_watch.py` importa `td3_train.py`, 
 **PPO**
 ```bash
 cd PPO
-python ppo_funcional_vectorized.py --mode train                                  # entrenar desde cero
-python ppo_funcional_vectorized.py --mode resume                                 # continuar desde un checkpoint
+python ppo_funcional_vectorized.py --mode train                                  # entrenar desde cero (ambiente modificado, 10M pasos)
+python ppo_funcional_vectorized.py --mode train --env normal --total_steps 5000000  # entrenar en el ambiente normal, 5M pasos
+python ppo_funcional_vectorized.py --mode resume                                 # continuar desde un checkpoint (mismos --env y --total_steps)
 python ppo_funcional_vectorized.py --mode eval                                   # evaluar
 python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium      # evaluar en el ambiente modificado
 ```

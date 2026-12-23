@@ -691,9 +691,10 @@ class PPOAgent:
             self.scheduler.load_state_dict(checkpoint['scheduler_state'])
         
         if 'rng_states' in checkpoint:
-            torch.set_rng_state(checkpoint['rng_states']['torch'])
-            if checkpoint['rng_states']['torch_cuda'] and torch.cuda.is_available():
-                torch.cuda.set_rng_state(checkpoint['rng_states']['torch_cuda'])
+            # .cpu(): map_location los mueve a la GPU y PyTorch los exige en CPU
+            torch.set_rng_state(checkpoint['rng_states']['torch'].cpu())
+            if checkpoint['rng_states']['torch_cuda'] is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state(checkpoint['rng_states']['torch_cuda'].cpu())
             np.random.set_state(checkpoint['rng_states']['numpy'])
         
         global_steps = checkpoint.get('global_steps', 0)

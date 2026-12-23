@@ -85,6 +85,8 @@ class SlipperyFloorWrapper(Wrapper):
                 self.friction_coef * 0.5, 
                 self.friction_coef * 0.1 
             ]
+            #Sin prioridad MuJoCo usa la fricción mayor del par pie-suelo (1.0) y el cambio no tiene efecto
+            model.geom_priority[0] = 1
         
         return obs, info
     
@@ -92,84 +94,22 @@ class SlipperyFloorWrapper(Wrapper):
         # Restaurar fricción original al cerrar
         if self.original_friction is not None and hasattr(self.env.unwrapped, 'model'):
             self.env.unwrapped.model.geom_friction[0] = self.original_friction
+            self.env.unwrapped.model.geom_priority[0] = 0
         super().close()
 
 
 class SlopedFloorWrapper(Wrapper):
+    """Simula la pendiente inclinando la gravedad (equivale a inclinar el piso; el humanoide avanza en +X).
+    Eje 'y': frontal, ángulo positivo = subida, negativo = bajada. Eje 'x': lateral."""
     def __init__(self, env, slope_angle=10.0, slope_axis='y'):
         super().__init__(env)
-        self.slope_angle = slope_angle
-        self.slope_axis = slope_axis.lower()
-        self.original_quat = None
-        self.gravity_modified = False
-        
-    def reset(self, **kwargs):
-        obs, info = self.env.reset(**kwargs)
-        
-        if hasattr(self.env.unwrapped, 'model'):
-            model = self.env.unwrapped.model
-            
-            # MÉTODO 1: Rotar el suelo (geom del floor)
-            # Guardar orientación original del suelo
-            if self.original_quat is None:
-                # El suelo es el body 0 en Humanoid-v5
-                self.original_quat = model.body_quat[0].copy()
-            
-            # Crear rotación para la pendiente
-            angle_rad = np.deg2rad(self.slope_angle)
-            
-            if self.slope_axis == 'x':
-                # Pendiente lateral (roll)
-                quat = self._euler_to_quat(angle_rad, 0, 0)
-            else:  # 'y'
-                # Pendiente frontal (pitch) - SUBIDA hacia adelante
-                quat = self._euler_to_quat(0, -angle_rad, 0)  # Negativo para inclinar correctamente
-            
-            # Aplicar rotación al suelo
-            model.body_quat[0] = quat
-            
-            # MÉTODO 2 (ALTERNATIVO): Modificar gravedad para simular pendiente
-            # Esto hace que "sienta" como si hubiera una pendiente
-            if not self.gravity_modified:
-                original_gravity = model.opt.gravity.copy()
-                
-                # Modificar componente de gravedad según pendiente
-                if self.slope_axis == 'y':
-                    # Pendiente hacia adelante: agregar componente Y a la gravedad
-                    model.opt.gravity[1] = original_gravity[1] + 9.81 * np.sin(angle_rad)
-                    model.opt.gravity[2] = original_gravity[2] * np.cos(angle_rad)
-                else:  # 'x'
-                    #Pendiente lateral
-                    model.opt.gravity[0] = original_gravity[0] + 9.81 * np.sin(angle_rad)
-                    model.opt.gravity[2] = original_gravity[2] * np.cos(angle_rad)
-                
-                self.gravity_modified = True
-        
-        return obs, info
-    
-    def _euler_to_quat(self, roll, pitch, yaw):
-        cy = np.cos(yaw * 0.5)
-        sy = np.sin(yaw * 0.5)
-        cp = np.cos(pitch * 0.5)
-        sp = np.sin(pitch * 0.5)
-        cr = np.cos(roll * 0.5)
-        sr = np.sin(roll * 0.5)
-        
-        w = cr * cp * cy + sr * sp * sy
-        x = sr * cp * cy - cr * sp * sy
-        y = cr * sp * cy + sr * cp * sy
-        z = cr * cp * sy - sr * sp * cy
-        
-        return np.array([w, x, y, z])
-    
+        angle_rad = np.deg2rad(slope_angle)
+        gravity = self.env.unwrapped.model.opt.gravity
+        gravity[0 if slope_axis.lower() == 'y' else 1] = -9.81 * np.sin(angle_rad)
+        gravity[2] = -9.81 * np.cos(angle_rad)
+
     def close(self):
-        #Restaurar orientación y gravedad original
-        if self.original_quat is not None and hasattr(self.env.unwrapped, 'model'):
-            model = self.env.unwrapped.model
-            model.body_quat[0] = self.original_quat
-            #Restaurar gravedad por defecto
-            if self.gravity_modified:
-                model.opt.gravity[:] = [0, 0, -9.81]
+        self.env.unwrapped.model.opt.gravity[:] = [0, 0, -9.81]
         super().close()
 
 
@@ -225,10 +165,10 @@ def make_challenging_humanoid(difficulty='medium', wind=True, slippery=True, slo
         )
         wind_type = "variable" if config.get('variable_wind') else "constante"
         direction_str = {
-            0: "derecha",
-            90: "adelante", 
-            180: "izquierda",
-            270: "ATRAS"
+            0: "a favor",
+            90: "lateral izquierdo",
+            180: "en contra",
+            270: "lateral derecho"
         }.get(config['wind_direction'], f"{config['wind_direction']}°")
         
         print(f" Viento {wind_type}: {config['wind_strength']:.1f}N {direction_str}")

@@ -46,7 +46,7 @@ La presentación completa, con las curvas de entrenamiento, está en [`AgenteHum
 ├── TD3/
 │   ├── td3_train.py                  entrenamiento de TD3 (etapas balance y walk)
 │   └── td3_watch.py                  visualización de un checkpoint
-├── evaluar_robustez.py               compara los tres agentes con viento, piso resbaladizo y pendiente
+├── evaluar_robustez.py               compara los tres agentes con viento, piso resbaladizo, pendiente y escalones
 ├── Videos/                           ejecuciones de los agentes
 ├── requirements.txt                  dependencias
 ├── kaggle_entrenamiento.ipynb        notebook para entrenar en Kaggle (clona el repo, entrena y reanuda)
@@ -73,7 +73,7 @@ python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium     
 
 **Robustez** (los tres agentes, desde la raíz; las rutas de los modelos están en `CHECKPOINTS`)
 ```bash
-python evaluar_robustez.py                    # 40 episodios por condición, ~8 min con 6 procesos
+python evaluar_robustez.py                    # 40 episodios por condición, ~10 min con 6 procesos
 python evaluar_robustez.py --only friccion    # solo algunas condiciones
 ```
 

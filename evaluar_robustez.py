@@ -1,10 +1,11 @@
-"""Compara PPO, SAC y TD3 ya entrenados bajo viento, piso resbaladizo y pendiente (sin ruido ni ventana).
+"""Compara PPO, SAC y TD3 ya entrenados bajo viento, piso resbaladizo, pendiente y escalones (sin ruido ni ventana).
 Todos usan las mismas semillas. Guarda un episodio por fila en un CSV e imprime el resumen."""
 import argparse
 import csv
 import os
 import pickle
 import sys
+import tempfile
 from multiprocessing import Pool
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""  # las redes son chicas: en CPU es más rápido y permite varios procesos
@@ -32,6 +33,37 @@ class HideWind(gym.ObservationWrapper):
         return obs
 
 
+class Obstacle(gym.Wrapper):
+    """Obstáculo de `height` m de alto y `depth` m de largo que cruza todo el camino. El agente no lo observa.
+    Parte a 8-10 m según la semilla, para no llegar siempre en la misma fase del paso."""
+    X = 8.0
+
+    def __init__(self, height, depth):
+        xml = os.path.join(os.path.dirname(gym.envs.mujoco.__file__), "assets", "humanoid.xml")
+        with open(xml, encoding="utf-8") as f:
+            text = f.read()
+        geom = (f'<geom name="obstacle" type="box" condim="3" friction="1 .1 .1" '
+                f'pos="{self.X + depth / 2} 0 {height / 2}" size="{depth / 2} 100 {height / 2}"/>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "humanoid.xml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text.replace("</worldbody>", geom + "</worldbody>"))
+            super().__init__(gym.make("Humanoid-v5", xml_file=path))
+
+    def reset(self, *, seed=None, options=None):
+        obs, info = self.env.reset(seed=seed, options=options)
+        u = self.env.unwrapped
+        qpos = u.data.qpos.copy()
+        qpos[0] -= np.random.default_rng(seed).uniform(0, 2)  # x no está en la observación
+        u.set_state(qpos, u.data.qvel.copy())
+        return obs, info
+
+    def step(self, action):
+        obs, reward, fell, truncated, info = self.env.step(action)
+        info["crossed"] = info["x_position"] > self.X + 2  # 2 m más allá del borde: no basta con caer encima
+        return obs, reward, fell, truncated, info
+
+
 # "izquierda"/"derecha" = hacia dónde empuja el viento o baja la pendiente; se prueban ambas porque la marcha es asimétrica
 # Fuerza en N sobre el torso (el humanoide pesa ~42 kg); fricción normal = 1.0; pendiente en grados
 CONDITIONS = {"normal": lambda e: e}
@@ -47,6 +79,9 @@ for a in (3, 6):
     CONDITIONS[f"bajada {a}"] = lambda e, a=a: SlopedFloorWrapper(e, -a, "y")
     CONDITIONS[f"lateral izquierda {a}"] = lambda e, a=a: SlopedFloorWrapper(e, -a, "x")
     CONDITIONS[f"lateral derecha {a}"] = lambda e, a=a: SlopedFloorWrapper(e, a, "x")
+for cm in (0.1, 2, 5, 10):  # 0.1 cm: control, no debe cambiar nada
+    CONDITIONS[f"escalon {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 200)
+    CONDITIONS[f"tope {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 0.2)
 
 
 def load_policy(name, env):
@@ -92,7 +127,8 @@ def run(task):
         while not done:
             obs, reward, fell, truncated, info = env.step(policy(obs))
             ret, steps, vel, done = ret + reward, steps + 1, vel + info["x_velocity"], fell or truncated
-        rows.append([name, cond, seed, ret, steps, vel / steps, vel * env.unwrapped.dt, int(fell)])
+        rows.append([name, cond, seed, ret, steps, vel / steps, vel * env.unwrapped.dt, int(fell),
+                     float(info.get("crossed", "nan"))])
     env.close()
     return rows
 
@@ -117,14 +153,14 @@ def main():
 
     with open(args.out, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["agente", "condicion", "semilla", "retorno", "pasos", "velocidad", "distancia", "caida"])
+        w.writerow(["agente", "condicion", "semilla", "retorno", "pasos", "velocidad", "distancia", "caida", "supera_obstaculo"])
         w.writerows(rows)
 
-    print(f"{'condicion':32}{'agente':8}{'media':>8}{'peor':>8}{'caidas':>9}{'m/s':>7}{'dist m':>8}")
+    print(f"{'condicion':32}{'agente':8}{'media':>8}{'peor':>8}{'caidas':>9}{'m/s':>7}{'dist m':>8}{'supera':>8}")
     for c in conditions:
         for n in CHECKPOINTS:
             x = np.array([r[3:] for r in rows if r[:2] == [n, c]])
-            print(f"{c:32}{n:8}{x[:, 0].mean():8.0f}{x[:, 0].min():8.0f}{int(x[:, 4].sum()):5d}/{len(x):<3d}{x[:, 2].mean():7.2f}{x[:, 3].mean():8.1f}")
+            print(f"{c:32}{n:8}{x[:, 0].mean():8.0f}{x[:, 0].min():8.0f}{int(x[:, 4].sum()):5d}/{len(x):<3d}{x[:, 2].mean():7.2f}{x[:, 3].mean():8.1f}{x[:, 5].mean():8.0%}")
 
 
 if __name__ == "__main__":

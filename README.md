@@ -14,7 +14,74 @@ Comparamos tres algoritmos de aprendizaje por refuerzo profundo, **PPO**, **SAC*
 
 Para evaluar la robustez, PPO incluye un **ambiente modificado** con cuatro niveles de dificultad (`easy`, `medium`, `hard` y `extreme`) que combinan viento lateral, baja fricción y pendientes. SAC se evaluó aplicando una fuerza de viento sobre el torso.
 
-## Resultados
+## Resultados del reentrenamiento (diciembre de 2026)
+
+Después del curso corregimos los tres algoritmos y los volvimos a entrenar en igualdad de condiciones: `Humanoid-v5` con su recompensa original, piso plano, sin perturbaciones y 5 millones de pasos cada uno. De cada algoritmo elegimos el checkpoint con el peor episodio más alto (10 episodios) y lo evaluamos con 40 episodios nuevos, sin ruido y con las mismas semillas para los tres.
+
+### Comparación base
+
+| Agente | Retorno medio | Peor episodio | Caídas | Velocidad |
+|---|---|---|---|---|
+| **SAC** (5M) | **9.363** | **9.311** | 0 de 40 | **3,80 m/s** |
+| **PPO** (5M) | 7.545 | 7.487 | 0 de 40 | 2,33 m/s |
+| **TD3** (4,8M) | 7.416 | 478 | 1 de 40 | 2,35 m/s |
+
+- **SAC** obtiene el mayor retorno y es el más rápido, pero varía mucho entre checkpoints: de los 20 guardados entre 3,1M y 5M, solo 10 completan todos los episodios sin caerse.
+- **PPO** es el más parejo durante el entrenamiento: no se cae desde 1,5M pasos y mejora en cada checkpoint evaluado.
+- **PPO y TD3** quedan casi empatados. La diferencia en la media se debe a la única caída de TD3.
+
+### Robustez
+
+Los mismos agentes, sin reentrenar, frente a perturbaciones que no vieron al entrenar. Caídas en 40 episodios (menos es mejor):
+
+| Condición | SAC | PPO | TD3 |
+|---|---|---|---|
+| Viento en contra, 10 N | **0** | 40 | 40 |
+| Viento hacia la izquierda, 10 N | **37** | 40 | 40 |
+| Viento hacia la derecha, 10 N | 34 | **0** | 40 |
+| Fricción 0,6 (normal: 1,0) | **0** | 12 | 6 |
+| Fricción 0,4 | 23 | **6** | 18 |
+| Fricción 0,2 | 40 | 40 | 40 |
+| Subida de 3° | **0** | 23 | 5 |
+| Bajada de 3° | **0** | 40 | 40 |
+| Pendiente lateral de 3°, baja a la izquierda | **7** | 18 | 39 |
+| Pendiente lateral de 3°, baja a la derecha | **0** | **0** | 39 |
+
+En las 20 condiciones de viento, fricción y pendiente que probamos, SAC se cayó en el 48% de los episodios, PPO en el 62% y TD3 en el 88%.
+
+- **SAC es el más robusto en general**, además del más rápido.
+- **PPO depende del lado:** resiste bien los empujes hacia la derecha y mal los empujes hacia la izquierda.
+- **El viento también altera lo que observa la red.** `Humanoid-v5` incluye en la observación la fuerza externa sobre el torso, casi siempre nula durante el entrenamiento. Al ocultar ese dato, las caídas por viento bajan de 189 a 73 de 360 en SAC, de 238 a 162 en PPO y de 360 a 213 en TD3.
+
+### Escalones
+
+El *escalón* sube el piso y lo deja arriba; el *tope* es una barra de 20 cm de ancho. Los agentes no observan el terreno. Caídas en 40 episodios y, entre paréntesis, en cuántos superan el obstáculo:
+
+| Obstáculo | SAC | PPO | TD3 |
+|---|---|---|---|
+| Escalón de 2 cm | 0 (40) | 0 (40) | 31 (37) |
+| Tope de 2 cm | 0 (40) | 0 (40) | 11 (34) |
+| Escalón de 5 cm | 36 (40) | **0** (40) | 40 (3) |
+| Tope de 5 cm | 9 (39) | **6** (34) | 39 (1) |
+| Escalón de 10 cm | 40 (21) | **37** (3) | 40 (0) |
+| Tope de 10 cm | **23** (20) | 40 (0) | 40 (0) |
+
+- **TD3 casi no levanta los pies:** la altura máxima mediana por paso (pie derecho / izquierdo) es de 4 / 6 cm, contra 11 / 21 cm de PPO y 19 / 31 cm de SAC. Es coherente con que falle desde obstáculos de 2 a 5 cm.
+- **SAC sube siempre el escalón de 5 cm, pero suele caerse después**, porque observa una altura distinta a la del entrenamiento. Al corregir ese valor, sus caídas bajan de 36 a 6.
+
+### Conclusión
+
+En estas pruebas SAC es el mejor en rendimiento, velocidad y robustez general. PPO es el más estable al entrenar y el que mejor resiste el escalón de 5 cm. TD3 iguala a PPO en piso plano, pero es el más frágil fuera de él. **Un buen retorno en el ambiente original no garantiza robustez:** PPO y TD3 tienen retornos casi iguales y resisten las perturbaciones de forma muy distinta.
+
+**Limitaciones:** hay un solo entrenamiento por algoritmo, así que las diferencias pequeñas (como PPO y TD3 en piso plano) no son concluyentes. El entrenamiento de SAC se retomó en 2,5M pasos sin su *replay buffer*. TD3 usa retornos de 3 pasos y LayerNorm en los críticos, no la versión original.
+
+Las pruebas de robustez y escalones se repiten con `evaluar_robustez.py`.
+
+## Resultados de la presentación (2025)
+
+Conclusiones del trabajo original del curso, con otros entrenamientos. No son comparables con las de arriba.
+
+> **Corrección:** el piso resbaladizo del ambiente modificado de PPO no tenía efecto por un error en el código, ya corregido. Las pruebas de robustez de PPO de esta etapa, incluido el video, tuvieron viento pero no baja fricción.
 
 - **SAC** aprende rápido: a los 400 mil pasos ya mantiene el equilibrio y a los 1,6 millones camina de forma coordinada. Pero es inestable: cerca de los 900 mil pasos su recompensa cayó de ~4.000 a ~2.000, y el viento logra derribarlo.
 - **PPO** resultó el más robusto para la locomoción. El *early stopping* por KL evita actualizaciones demasiado bruscas y el learning rate decreciente permite un control fino al final del entrenamiento.

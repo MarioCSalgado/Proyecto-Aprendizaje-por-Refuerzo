@@ -104,7 +104,9 @@ La presentación completa, con las curvas de entrenamiento, está en [`AgenteHum
 ## Estructura
 
 ```
-├── PPO/ppo_funcional_vectorized.py   entrenamiento y evaluación de PPO (ambiente normal y modificado)
+├── PPO/
+│   ├── ppo_funcional_vectorized.py   entrenamiento y evaluación de PPO (ambiente normal, modificado y terreno variable)
+│   └── test_terreno.py               comprueba el terreno variable
 ├── SAC/
 │   ├── sac.py                        entrenamiento de SAC
 │   ├── eval_sac.py                   evaluación de todos los checkpoints
@@ -134,6 +136,10 @@ cd PPO
 python ppo_funcional_vectorized.py --mode train                                  # entrenar desde cero (ambiente modificado, 10M pasos)
 python ppo_funcional_vectorized.py --mode train --env normal --total_steps 5000000  # entrenar en el ambiente normal, 5M pasos
 python ppo_funcional_vectorized.py --mode resume                                 # continuar desde un checkpoint (mismos --env y --total_steps)
+python ppo_funcional_vectorized.py --mode resume --env terrain --total_steps 10000000 \
+  --checkpoint checkpoints/checkpoint_5001216.pt                                 # adaptar un modelo que ya camina a terreno variable
+# --env terrain_hard agrega escaleras y piso más resbaladizo; --env terrain_vision, además, le da la altura del suelo por delante
+python test_terreno.py                                                           # comprobar el terreno variable
 python ppo_funcional_vectorized.py --mode eval                                   # evaluar
 python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium      # evaluar en el ambiente modificado
 ```
@@ -142,6 +148,7 @@ python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium     
 ```bash
 python evaluar_robustez.py                    # 40 episodios por condición, ~10 min con 6 procesos
 python evaluar_robustez.py --only friccion    # solo algunas condiciones
+python evaluar_robustez.py --checkpoint "PPO terreno=PPO/checkpoints/checkpoint_final.pt"   # otro modelo
 ```
 
 **SAC**

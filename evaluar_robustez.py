@@ -5,7 +5,6 @@ import csv
 import os
 import pickle
 import sys
-import tempfile
 from multiprocessing import Pool
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""  # las redes son chicas: en CPU es más rápido y permite varios procesos
@@ -16,7 +15,8 @@ import gymnasium as gym
 import numpy as np
 import torch
 
-from ppo_funcional_vectorized import ActorCritic, SlipperyFloorWrapper, SlopedFloorWrapper, WindForceWrapper
+from ppo_funcional_vectorized import (ActorCritic, HardTerrainWrapper, SlipperyFloorWrapper, SlopedFloorWrapper, TerrainWrapper,
+                                      WindForceWrapper, make_humanoid_with_boxes, terrain_scan)
 
 CHECKPOINTS = {
     "SAC": "SAC/models_sac_propio/policy_5000000.pth",
@@ -35,20 +35,17 @@ class HideWind(gym.ObservationWrapper):
 
 class Obstacle(gym.Wrapper):
     """Obstáculo de `height` m de alto y `depth` m de largo que cruza todo el camino. El agente no lo observa.
+    Con steps > 1 es una escalera que sube y baja, con peldaños de `height` y huella de `TREAD`.
     Parte a 8-10 m según la semilla, para no llegar siempre en la misma fase del paso."""
     X = 8.0
+    TREAD = 0.5
 
-    def __init__(self, height, depth):
-        xml = os.path.join(os.path.dirname(gym.envs.mujoco.__file__), "assets", "humanoid.xml")
-        with open(xml, encoding="utf-8") as f:
-            text = f.read()
-        geom = (f'<geom name="obstacle" type="box" condim="3" friction="1 .1 .1" '
-                f'pos="{self.X + depth / 2} 0 {height / 2}" size="{depth / 2} 100 {height / 2}"/>')
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "humanoid.xml")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text.replace("</worldbody>", geom + "</worldbody>"))
-            super().__init__(gym.make("Humanoid-v5", xml_file=path))
+    def __init__(self, height, depth, steps=1):
+        super().__init__(make_humanoid_with_boxes(
+            [(self.X + k * self.TREAD, depth + 2 * self.TREAD * (steps - 1 - k), 0, (k + 1) * height)
+             for k in range(steps)]))
+        # 2 m más allá del borde (o del final de la escalera): no basta con caer encima
+        self.goal = self.X + 2 + (depth + 2 * self.TREAD * (steps - 1) if steps > 1 else 0)
 
     def reset(self, *, seed=None, options=None):
         obs, info = self.env.reset(seed=seed, options=options)
@@ -60,7 +57,7 @@ class Obstacle(gym.Wrapper):
 
     def step(self, action):
         obs, reward, fell, truncated, info = self.env.step(action)
-        info["crossed"] = info["x_position"] > self.X + 2  # 2 m más allá del borde: no basta con caer encima
+        info["crossed"] = info["x_position"] > self.goal
         return obs, reward, fell, truncated, info
 
 
@@ -82,20 +79,26 @@ for a in (3, 6):
 for cm in (0.1, 2, 5, 10):  # 0.1 cm: control, no debe cambiar nada
     CONDITIONS[f"escalon {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 200)
     CONDITIONS[f"tope {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 0.2)
+for cm in (5, 10):
+    CONDITIONS[f"escalera {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 2.0, steps=4)
+for level in (0.5, 1.0):  # todo mezclado y al azar, como en --env terrain (mixto) y terrain_hard (dificil, 30 s)
+    CONDITIONS[f"dificil {level}"] = lambda e, n=level: HardTerrainWrapper(level=n, adaptive=False)
+    CONDITIONS[f"mixto {level}"] = lambda e, n=level: TerrainWrapper(level=n, adaptive=False)
 
 
-def load_policy(name, env):
-    """Devuelve una función obs -> acción determinista."""
-    path = os.path.join(ROOT, CHECKPOINTS[name])
+def load_policy(name, path, env):
+    """Devuelve una función obs -> acción determinista. El algoritmo es el comienzo del nombre (PPO, SAC o TD3)."""
     data = torch.load(path, map_location="cpu", weights_only=False)
     O, A = env.observation_space.shape[0], env.action_space
-    if name == "PPO":
-        net = ActorCritic(O, A.shape[0], data["config"]["hidden"], action_low=A.low, action_high=A.high)
+    if name.startswith("PPO"):
+        n_inputs = data["model_state"]["actor.0.weight"].shape[1]
+        net = ActorCritic(n_inputs, A.shape[0], data["config"]["hidden"], action_low=A.low, action_high=A.high)
         net.load_state_dict(data["model_state"])
         rms = data["obs_rms"]
-        norm = lambda o: np.clip((o - rms["mean"]) / np.sqrt(rms["var"] + 1e-8), -10, 10)
+        see = (lambda o: np.append(o, terrain_scan(env))) if n_inputs > O else (lambda o: o)  # entrenado con visión
+        norm = lambda o: np.clip((see(o) - rms["mean"]) / np.sqrt(rms["var"] + 1e-8), -10, 10)
         act = lambda x: torch.tanh(net.actor(x)) * net.action_scale + net.action_bias
-    elif name == "SAC":
+    elif name.startswith("SAC"):
         from sac import GaussianPolicy
         net = GaussianPolicy(O, A.shape[0], A)
         net.load_state_dict(data)
@@ -116,10 +119,10 @@ def load_policy(name, env):
 
 
 def run(task):
-    name, cond, seeds = task
+    name, path, cond, seeds = task
     torch.set_num_threads(1)
     env = CONDITIONS[cond](gym.make("Humanoid-v5"))
-    policy = load_policy(name, env)
+    policy = load_policy(name, path, env)
     rows = []
     for seed in seeds:
         obs, _ = env.reset(seed=seed)
@@ -137,6 +140,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--episodes", type=int, default=40)
     ap.add_argument("--only", default="", help="solo las condiciones que contienen este texto")
+    ap.add_argument("--first_seed", type=int, default=1000)
+    ap.add_argument("--checkpoint", action="append", metavar="NOMBRE=RUTA",
+                    help="evalúa este modelo en vez de los de CHECKPOINTS (se puede repetir); "
+                         "NOMBRE empieza con PPO, SAC o TD3")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--out", default="robustez.csv")
     args = ap.parse_args()
@@ -145,9 +152,15 @@ def main():
     conditions = [c for c in CONDITIONS if args.only in c]
     if not conditions:
         ap.error(f"ninguna condición contiene '{args.only}'")
+    agents = {n: os.path.join(ROOT, p) for n, p in CHECKPOINTS.items()}
+    if args.checkpoint:
+        agents = dict(c.partition("=")[::2] for c in args.checkpoint)
+    for n, p in agents.items():
+        if not n.startswith(("PPO", "SAC", "TD3")) or not os.path.isfile(p):
+            ap.error(f"checkpoint no válido: '{n}={p}'")
 
-    seeds = range(1000, 1000 + args.episodes)
-    tasks = [(n, c, seeds[i:i + 10]) for c in conditions for n in CHECKPOINTS for i in range(0, args.episodes, 10)]
+    seeds = range(args.first_seed, args.first_seed + args.episodes)
+    tasks = [(n, p, c, seeds[i:i + 10]) for c in conditions for n, p in agents.items() for i in range(0, args.episodes, 10)]
     with Pool(args.workers) as pool:
         rows = [r for chunk in pool.map(run, tasks, chunksize=1) for r in chunk]
 
@@ -156,11 +169,11 @@ def main():
         w.writerow(["agente", "condicion", "semilla", "retorno", "pasos", "velocidad", "distancia", "caida", "supera_obstaculo"])
         w.writerows(rows)
 
-    print(f"{'condicion':32}{'agente':8}{'media':>8}{'peor':>8}{'caidas':>9}{'m/s':>7}{'dist m':>8}{'supera':>8}")
+    print(f"{'condicion':32}{'agente':14}{'media':>8}{'peor':>8}{'caidas':>9}{'m/s':>7}{'dist m':>8}{'supera':>8}")
     for c in conditions:
-        for n in CHECKPOINTS:
+        for n in agents:
             x = np.array([r[3:] for r in rows if r[:2] == [n, c]])
-            print(f"{c:32}{n:8}{x[:, 0].mean():8.0f}{x[:, 0].min():8.0f}{int(x[:, 4].sum()):5d}/{len(x):<3d}{x[:, 2].mean():7.2f}{x[:, 3].mean():8.1f}{x[:, 5].mean():8.0%}")
+            print(f"{c:32}{n:14}{x[:, 0].mean():8.0f}{x[:, 0].min():8.0f}{int(x[:, 4].sum()):5d}/{len(x):<3d}{x[:, 2].mean():7.2f}{x[:, 3].mean():8.1f}{x[:, 5].mean():8.0%}")
 
 
 if __name__ == "__main__":

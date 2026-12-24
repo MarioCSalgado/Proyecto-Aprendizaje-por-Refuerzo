@@ -1,13 +1,16 @@
 import math
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 
 import gymnasium as gym
+import mujoco
 import numpy as np
 import torch
 import torch.nn as nn
 from gymnasium import Wrapper
+from gymnasium.envs import mujoco as gym_mujoco
 from gymnasium.wrappers.utils import RunningMeanStd
 from torch.distributions.normal import Normal
 from torch.utils.tensorboard import SummaryWriter
@@ -175,6 +178,180 @@ def make_challenging_humanoid(difficulty='medium', wind=True, slippery=True, slo
     
     return env
 
+
+def make_humanoid_with_boxes(boxes, **kwargs):
+    """Humanoid-v5 con cajas fijas que cruzan todo el camino. Cada caja: (x inicial, largo, z inferior, z superior), en m.
+    Las cajas son geoms 1..n del modelo y no cambian la observación."""
+    xml = os.path.join(os.path.dirname(gym_mujoco.__file__), "assets", "humanoid.xml")
+    with open(xml, encoding="utf-8") as f:
+        text = f.read()
+    geoms = "".join(
+        f'<geom name="box{i}" type="box" condim="3" friction="1 .1 .1" '
+        f'pos="{x + length / 2} 0 {(low + top) / 2}" size="{length / 2} 100 {(top - low) / 2}"/>'
+        for i, (x, length, low, top) in enumerate(boxes))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "humanoid.xml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace("</worldbody>", geoms + "</worldbody>"))
+        return gym.make("Humanoid-v5", xml_file=path, **kwargs)
+
+
+def ground_height(model, x):
+    """Altura del suelo (piso o caja) en cada posición x."""
+    boxes = np.flatnonzero(model.geom_bodyid == 0)[1:]  # el geom 0 es el piso
+    pos, size = model.geom_pos[boxes], model.geom_size[boxes]
+    inside = np.abs(np.reshape(x, (-1, 1)) - pos[:, 0]) <= size[:, 0]
+    return np.max(np.where(inside, pos[:, 2] + size[:, 2], 0.0), axis=1, initial=0.0)
+
+
+SCAN = np.linspace(-0.3, 1.5, 19)  # m por delante del torso, cada 10 cm
+
+
+def terrain_scan(env):
+    """Lo que "ve" el agente: altura del suelo en SCAN, en decímetros para que quede en la escala de las demás entradas."""
+    return 10.0 * ground_height(env.unwrapped.model, env.unwrapped.data.qpos[0] + SCAN)
+
+
+class TerrainScanWrapper(gym.ObservationWrapper):
+    """Agrega terrain_scan al final de la observación."""
+    def __init__(self, env):
+        super().__init__(env)
+        n = env.observation_space.shape[0] + len(SCAN)
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, (n,), np.float64)
+
+    def observation(self, obs):
+        return np.concatenate([obs, terrain_scan(self)])
+
+
+class TerrainWrapper(Wrapper):
+    """Terreno distinto en cada episodio: viento, piso resbaladizo, pendiente en cualquier dirección y obstáculos
+    (topes de 20 cm y plataformas de 6 m, que obligan a subir y a bajar). Cada dificultad aparece la mitad de las veces.
+    `level` (0 a 1) escala los máximos. Con adaptive=True sube si el agente completa el episodio y baja si se cae,
+    y 1 de cada 5 episodios es en el ambiente normal para que no olvide caminar en plano."""
+    MAX_WIND = 20.0      # N
+    MIN_FRICTION = 0.35
+    MAX_SLOPE = 6.0      # grados
+    MAX_HEIGHT = 0.08    # m
+    LENGTHS = (0.2, 6.0, 0.2, 6.0)
+    THICKNESS = 1.0      # las cajas suben o bajan enteras: cambiarles el tamaño exigiría recalcular geom_rbound
+
+    def __init__(self, level=0.0, adaptive=True, **kwargs):
+        super().__init__(make_humanoid_with_boxes([(5.0, n, -self.THICKNESS, 0.01) for n in self.LENGTHS], **kwargs))
+        self.level, self.adaptive = level, adaptive
+        model = self.env.unwrapped.model
+        # la fase media de colisión usa cajas envolventes precalculadas, que no siguen a los geoms movidos
+        model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_MIDPHASE
+        self.ground = list(range(len(self.LENGTHS) + 1))  # piso y cajas
+        model.geom_priority[self.ground] = 1  # manda la fricción del suelo, no la del pie
+
+    def _place_next_box(self):
+        """Pone la caja más antigua delante de la última, con altura nueva."""
+        rng, model = self.env.unwrapped.np_random, self.env.unwrapped.model
+        i, length = self.next_box, self.LENGTHS[self.next_box]
+        x = self.last_end + rng.uniform(2, 4)
+        top = self.max_height * rng.uniform(0.3, 1) if self.max_height > 0 else -0.05  # sin obstáculos: bajo el piso
+        model.geom_pos[1 + i] = [x + length / 2, 0, top - (self.THICKNESS + 0.01) / 2]
+        self.box_end[i] = self.last_end = x + length
+        self.next_box = (i + 1) % len(self.LENGTHS)
+
+    def _new_wind(self):
+        rng = self.env.unwrapped.np_random
+        angle, force = rng.uniform(0, 2 * np.pi), self.max_wind * rng.uniform(0.3, 1)
+        self.wind = [force * np.cos(angle), force * np.sin(angle), 0.0]
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        rng, model = self.env.unwrapped.np_random, self.env.unwrapped.model
+        self.flat = self.adaptive and rng.random() < 0.2
+        level = 0.0 if self.flat else self.level
+        severity = lambda: level * rng.random() if rng.random() < 0.5 else 0.0
+
+        model.geom_friction[self.ground, 0] = 1.0 - severity() * (1.0 - self.MIN_FRICTION)
+        slope, direction = np.deg2rad(severity() * self.MAX_SLOPE), rng.uniform(0, 2 * np.pi)
+        model.opt.gravity[:] = -9.81 * np.array(
+            [np.sin(slope) * np.cos(direction), np.sin(slope) * np.sin(direction), np.cos(slope)])
+        self.max_wind = severity() * self.MAX_WIND
+        self._new_wind()
+        self.max_height = severity() * self.MAX_HEIGHT
+        self.next_box, self.last_end, self.box_end = 0, 1.0, [-np.inf] * len(self.LENGTHS)
+        for _ in self.LENGTHS:
+            self._place_next_box()
+        return obs, info
+
+    def step(self, action):
+        if self.env.unwrapped.np_random.random() < 1 / 400:  # el viento cambia cada ~6 s
+            self._new_wind()
+        self.env.unwrapped.data.xfrc_applied[1, :3] = self.wind  # body 1 = torso
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        if info["x_position"] > self.box_end[self.next_box] + 2:  # ya quedó atrás
+            self._place_next_box()
+        if self.adaptive and not self.flat and (terminated or truncated):
+            self.level = float(np.clip(self.level + (-0.05 if terminated else 0.05), 0, 1))
+        return obs, reward, terminated, truncated, info
+
+
+class HardTerrainWrapper(TerrainWrapper):
+    """Segunda ronda: piso más resbaladizo, obstáculos más altos, escaleras de 2 a 4 peldaños que suben y bajan,
+    y episodios de 30 s."""
+    MIN_FRICTION = 0.2
+    MAX_HEIGHT = 0.12
+    LENGTHS = (6.0,) * 8  # reserva de cajas: el largo se cambia al colocarlas
+
+    def __init__(self, level=0.0, adaptive=True, **kwargs):
+        super().__init__(level, adaptive, max_episode_steps=2000, **kwargs)
+        # radio envolvente fijo y mayor que el de cualquier caja (miden 200 m de ancho): permite cambiarles el largo
+        self.env.unwrapped.model.geom_rbound[self.ground[1:]] = 101.0
+
+    def _place_next_box(self):
+        """Pone delante el próximo obstáculo si ya quedaron atrás las cajas que necesita.
+        Una escalera son cajas superpuestas, cada una más corta y más alta que la anterior."""
+        u = self.env.unwrapped
+        rng, model = u.np_random, u.model
+        if self.pending is None:
+            kind = rng.integers(3)
+            if self.max_height == 0 or kind == 0:
+                self.pending = 1, 0.0, 0.2    # tope: (peldaños, huella, largo de arriba)
+            elif kind == 1:
+                self.pending = 1, 0.0, 6.0    # plataforma
+            else:
+                self.pending = int(rng.integers(2, 5)), rng.uniform(0.35, 0.6), rng.uniform(1, 3)
+        steps, tread, top_length = self.pending
+        slots = [(self.next_box + k) % len(self.LENGTHS) for k in range(steps)]
+        if any(self.box_end[i] + 2 > u.data.qpos[0] for i in slots):
+            return
+        x = self.last_end + rng.uniform(2, 4)
+        riser = self.max_height * rng.uniform(0.3, 1)
+        for k, i in enumerate(slots):
+            length = top_length + 2 * tread * (steps - 1 - k)
+            start = x + k * tread
+            top = riser * (k + 1) if riser > 0 else -0.05
+            model.geom_size[1 + i, 0] = model.geom_aabb[1 + i, 3] = length / 2
+            model.geom_pos[1 + i] = [start + length / 2, 0, top - (self.THICKNESS + 0.01) / 2]
+            self.box_end[i] = start + length
+        self.last_end = self.box_end[slots[0]]
+        self.next_box = (slots[-1] + 1) % len(self.LENGTHS)
+        self.pending = None
+
+    def reset(self, **kwargs):
+        self.pending = None
+        return super().reset(**kwargs)
+
+    def step(self, action):
+        # Humanoid-v5 da por caído al torso fuera de 1-2 m sobre z=0; en una escalera hay que medir desde el suelo.
+        # Se usa el punto más bajo a su alrededor para no confundir un peldaño que recién empieza con una caída.
+        u = self.env.unwrapped
+        ground = ground_height(u.model, u.data.qpos[0] + np.array([-0.5, 0.0, 0.5])).min()
+        u._healthy_z_range = (1.0 + ground, 2.0 + ground)
+        return super().step(action)
+
+
+TERRAINS = {
+    'terrain': TerrainWrapper,
+    'terrain_hard': HardTerrainWrapper,
+    'terrain_vision': lambda: TerrainScanWrapper(HardTerrainWrapper()),
+}
+
+
 #Actor-Critic para acción continua con Tanh-Gaussian
 class ActorCritic(nn.Module):
     def __init__(self, obs_dim, act_dim, hidden=256, log_std_init=-0.5, action_low=None, action_high=None):
@@ -296,9 +473,12 @@ class VecRolloutBuffer:
 
 class PPOAgent:
     @staticmethod
-    def make_env(env_id, seed, idx, reward_scaling, use_modified_env=False, difficulty='medium'):
+    def make_env(env_id, seed, idx, reward_scaling, use_modified_env=False, difficulty='medium',
+                 terrain=''):
         def thunk():
-            if use_modified_env:
+            if terrain:
+                env = TERRAINS[terrain]()
+            elif use_modified_env:
                 # Ambiente modificado (viento + suelo resbaladizo)
                 env = make_challenging_humanoid(
                     difficulty=difficulty,
@@ -333,7 +513,8 @@ class PPOAgent:
                 i, 
                 getattr(cfg, 'reward_scaling', 1.0),
                 use_modified_env=getattr(cfg, 'use_modified_env', False),
-                difficulty=getattr(cfg, 'difficulty', 'medium')
+                difficulty=getattr(cfg, 'difficulty', 'medium'),
+                terrain=getattr(cfg, 'terrain', '')
             )
             for i in range(cfg.n_envs)
         ], autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
@@ -385,6 +566,8 @@ class PPOAgent:
         run_name = f"{cfg.env_id}"
         if getattr(cfg, 'use_modified_env', False):
             run_name += f"_modified_{cfg.difficulty}"
+        if getattr(cfg, 'terrain', ''):
+            run_name += f"_{cfg.terrain}"
         run_name += f"_{int(time.time())}"
         self.writer = SummaryWriter(f"runs/{run_name}")
         print(f" TensorBoard logs: runs/{run_name}")
@@ -617,11 +800,28 @@ class PPOAgent:
         torch.save(checkpoint, path)
         print(f" Checkpoint guardado: {path} (pasos: {global_steps})")
     
+    def _add_inputs(self, checkpoint):
+        """Adapta un modelo con menos entradas (sin visión del terreno): las nuevas parten con peso 0,
+        así que al comienzo actúa igual que antes."""
+        extra = self.buffer.obs.shape[-1] - checkpoint['model_state']['actor.0.weight'].shape[1]
+        if extra == 0:
+            return
+        pad = lambda w: torch.cat([w, w.new_zeros(w.shape[0], extra)], dim=1)
+        names = [n for n, _ in self.model.named_parameters()]
+        for name in ('actor.0.weight', 'critic.0.weight'):
+            checkpoint['model_state'][name] = pad(checkpoint['model_state'][name])
+            adam = checkpoint['optimizer_state']['state'][names.index(name)]
+            adam['exp_avg'], adam['exp_avg_sq'] = pad(adam['exp_avg']), pad(adam['exp_avg_sq'])
+        rms = checkpoint['obs_rms']
+        rms['mean'], rms['var'] = np.append(rms['mean'], np.zeros(extra)), np.append(rms['var'], np.ones(extra))
+        print(f"  Se agregaron {extra} entradas con peso 0")
+
     def load_checkpoint(self, path):
         if not os.path.exists(path):
             raise FileNotFoundError(f"No se encontró checkpoint en: {path}")
         
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        self._add_inputs(checkpoint)
         
         self.model.load_state_dict(checkpoint['model_state'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state'])
@@ -660,7 +860,7 @@ class PPOAgent:
         if self.obs_rms is None:
             raise ValueError("Este modelo es anterior a la normalización de observaciones; entrena desde cero.")
 
-        start = time.time()
+        start, start_steps = time.time(), global_steps
         steps_per_rollout = cfg.rollout_steps * cfg.n_envs
         
         checkpoint_dir = "checkpoints"
@@ -683,9 +883,14 @@ class PPOAgent:
                 
                 last_step, last_ret, last_len = logs[-1]
                 elapsed = time.time() - start
-                steps_per_sec = global_steps / elapsed if elapsed > 0 else 0
+                steps_per_sec = (global_steps - start_steps) / elapsed if elapsed > 0 else 0
                 
-                print(f"[steps {last_step}] return={last_ret:.2f} len={last_len} "
+                level = ""
+                if getattr(cfg, 'terrain', ''):
+                    terrain_level = np.mean(self.envs.get_attr('level'))
+                    self.writer.add_scalar('charts/terrain_level', terrain_level, last_step)
+                    level = f"nivel={terrain_level:.2f} "
+                print(f"[steps {last_step}] return={last_ret:.2f} len={last_len} {level}"
                       f"({steps_per_sec:.0f} steps/s)")
             
             self.update(global_steps)
@@ -796,8 +1001,11 @@ if __name__ == "__main__":
                        help='Dificultad del ambiente modificado')
     parser.add_argument('--no-render', action='store_true',
                        help='Desactivar visualización')
-    parser.add_argument('--env', type=str, default='modified', choices=['normal', 'modified'],
-                       help='Ambiente de entrenamiento: normal, o modified (viento y suelo resbaladizo)')
+    parser.add_argument('--env', type=str, default='modified', choices=['normal', 'modified', *TERRAINS],
+                       help='Ambiente de entrenamiento: normal, modified (viento y suelo resbaladizo) o terrain '
+                            '(viento, fricción, pendiente y obstáculos al azar, con dificultad progresiva); '
+                            'terrain_hard agrega escaleras y límites más altos; terrain_vision es terrain_hard '
+                            'y el agente ve la altura del suelo por delante')
     parser.add_argument('--total_steps', type=int, default=10_000_000,
                        help='Pasos totales de entrenamiento')
     args = parser.parse_args()
@@ -829,6 +1037,7 @@ if __name__ == "__main__":
         lr_warmup_updates: int = 10
         use_modified_env: bool = args.env == 'modified'
         difficulty: str = 'medium'
+        terrain: str = args.env if args.env in TERRAINS else ''
         device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
     cfg = PPOConfig()
@@ -959,6 +1168,8 @@ if __name__ == "__main__":
         # Guardar con nombre apropiado
         if cfg.use_modified_env:
             model_name = f"modelo_humanoid_modified_{cfg.difficulty}.pt"
+        elif cfg.terrain:
+            model_name = f"modelo_humanoid_{cfg.terrain}.pt"
         else:
             model_name = "modelo_humanoid_181225.pt"
         
@@ -1011,6 +1222,9 @@ python ppo_funcional_vectorized.py --mode train
 
 # Desde cero en el ambiente normal, 5 millones de pasos
 python ppo_funcional_vectorized.py --mode train --env normal --total_steps 5000000
+
+# Adaptar al terreno variable un modelo que ya camina (de 5M a 10M pasos)
+python ppo_funcional_vectorized.py --mode resume --env terrain --total_steps 10000000 --checkpoint checkpoints/checkpoint_5001216.pt
 
 # Continuar desde checkpoint (con los mismos --env y --total_steps del entrenamiento)
 python ppo_funcional_vectorized.py --mode resume

@@ -5,6 +5,8 @@ import torch.nn.functional as F
 import torch.optim as optim
 import numpy as np
 import os
+import sys
+import pickle
 import random
 import glob
 from torch.utils.tensorboard import SummaryWriter
@@ -16,6 +18,7 @@ from tqdm import tqdm
 # ==============================================================================
 CONFIG = {
     "env_name": "Humanoid-v5",           # antes v4 (daba el bonus de "sano" aun caído)
+    "terrain": False,                    # True: terreno por partes (terrain_skills de PPO); continúa el último checkpoint
     "total_steps": 1000000,
     "start_steps": 10_000,
     "batch_size": 256,
@@ -199,8 +202,36 @@ def load_latest(env, step=None):
 # ==============================================================================
 # 5. ENTRENAMIENTO CON REINICIO (RESUME)
 # ==============================================================================
+def add_inputs(policy, state, norm, extra):
+    """Adapta un checkpoint entrenado sin ver el terreno: agrega `extra` observaciones después de las que ya tenía.
+    Parten con peso 0, así que al comienzo actúa igual que antes."""
+    at = len(norm.obs_rms.mean)
+    def widen(d, key):
+        d[key] = torch.cat([d[key][:, :at], d[key].new_zeros(len(d[key]), extra), d[key][:, at:]], dim=1)
+    widen(policy, "base.0.weight")
+    if state:
+        for net in ("critic", "critic_target"):
+            widen(state[net], "q1.0.weight")
+            widen(state[net], "q2.0.weight")
+        q2_first = len(state["critic"]) // 2  # Adam numera los parámetros: primero los de q1 y después los de q2
+        for opt, i in (("policy_opt", 0), ("critic_opt", 0), ("critic_opt", q2_first)):
+            widen(state[opt]["state"][i], "exp_avg")
+            widen(state[opt]["state"][i], "exp_avg_sq")
+    norm.obs_rms.mean = np.append(norm.obs_rms.mean, np.zeros(extra))
+    norm.obs_rms.var = np.append(norm.obs_rms.var, np.ones(extra))
+
+
+def make_env():
+    if not CONFIG["terrain"]:
+        return gym.make(CONFIG["env_name"])
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "PPO"))
+    from ppo_funcional_vectorized import TERRAINS
+    return TERRAINS["terrain_skills"]()
+
+
 def save_checkpoint(agent, env, step):
     d = CONFIG["model_dir"]
+    level = env.venv.envs[0].env.level if CONFIG["terrain"] else None  # nivel de cada habilidad del terreno
     torch.save(agent.policy.state_dict(), f"{d}/policy_{step}.pth")  # lo que usan visualize_sac.py y viento.py
     torch.save({  # el resto, para reanudar sin perder el crítico ni la entropía
         "critic": agent.critic.state_dict(),
@@ -209,9 +240,10 @@ def save_checkpoint(agent, env, step):
         "critic_opt": agent.critic_opt.state_dict(),
         "policy_opt": agent.policy_opt.state_dict(),
         "alpha_opt": agent.alpha_opt.state_dict(),
+        "level": level,
     }, f"{d}/train_state_{step}.pth")
     env.save(f"{d}/vec_normalize_{step}.pkl")
-    print(f"\n💾 Checkpoint guardado en paso {step}")
+    print(f"\n💾 Checkpoint guardado en paso {step}" + (f" | nivel={np.round(level, 2)}" if CONFIG["terrain"] else ""))
 
 
 def train():
@@ -221,7 +253,7 @@ def train():
 
     # Entorno inicial. norm_reward=False: el buffer guardaba recompensas normalizadas con
     # estadísticas que van cambiando, y el crítico aprendía de valores inconsistentes.
-    env = DummyVecEnv([lambda: gym.make(CONFIG["env_name"])])
+    env = DummyVecEnv([make_env])
     env = VecNormalize(env, norm_obs=True, norm_reward=False, clip_obs=10.)
 
     agent = SACAgent(env.observation_space.shape[0], env.action_space)
@@ -235,22 +267,37 @@ def train():
         start_step = max(int(f.split('_')[-1].split('.')[0]) for f in policy_files)
         d = CONFIG["model_dir"]
         print(f"♻️ Reanudando desde paso {start_step}...")
-        agent.policy.load_state_dict(torch.load(f"{d}/policy_{start_step}.pth", map_location=device))
-
+        policy = torch.load(f"{d}/policy_{start_step}.pth", map_location=device)
         state_path = f"{d}/train_state_{start_step}.pth"
-        if os.path.exists(state_path):
-            st = torch.load(state_path, map_location=device)
+        st = torch.load(state_path, map_location=device, weights_only=False) if os.path.exists(state_path) else None
+        with open(f"{d}/vec_normalize_{start_step}.pkl", "rb") as f:
+            norm = pickle.load(f)
+
+        extra = env.observation_space.shape[0] - len(norm.obs_rms.mean)
+        if extra:
+            add_inputs(policy, st, norm, extra)
+            norm.observation_space = env.observation_space
+            print(f"Se agregaron {extra} entradas con peso 0")
+
+        agent.policy.load_state_dict(policy)
+        if st:
             agent.critic.load_state_dict(st["critic"])
             agent.critic_target.load_state_dict(st["critic_target"])
             agent.log_alpha.data.copy_(st["log_alpha"])
             agent.critic_opt.load_state_dict(st["critic_opt"])
             agent.policy_opt.load_state_dict(st["policy_opt"])
             agent.alpha_opt.load_state_dict(st["alpha_opt"])
+            if CONFIG["terrain"] and st.get("level") is not None:
+                env.venv.envs[0].env.level = st["level"]
         else:
             print("⚠️ Checkpoint de una versión anterior (solo política): el crítico parte de cero.")
 
-        env = VecNormalize.load(f"{d}/vec_normalize_{start_step}.pkl", env.venv)
+        norm.set_venv(env.venv)
+        env = norm
         env.training = True
+
+    # muestras antes de actualizar, también al reanudar (el buffer no se guarda); el terreno es nuevo: más variedad
+    warmup = CONFIG["start_steps"] * (5 if CONFIG["terrain"] else 1)
 
     obs = env.reset()
     raw_obs = env.get_original_obs()[0]
@@ -275,8 +322,7 @@ def train():
         raw_obs = env.get_original_obs()[0]
         episode_reward += reward[0]
 
-        # se espera a tener start_steps muestras, también al reanudar (el buffer no se guarda)
-        if len(memory) >= CONFIG["start_steps"]:
+        if len(memory) >= warmup:
             q_l, p_l, alpha = agent.update(memory, env.normalize_obs)
             if step % 100 == 0:
                 writer.add_scalar("Loss/Critic", q_l, step)
@@ -285,6 +331,10 @@ def train():
 
         if done[0]:  # DummyVecEnv ya reinició el ambiente
             writer.add_scalar("Rollout/Episode_Reward", episode_reward, step)
+            if CONFIG["terrain"]:
+                terrain = env.venv.envs[0].env
+                for skill, level in zip(terrain.SKILLS, terrain.level):
+                    writer.add_scalar(f"Terrain/{skill}", level, step)
             episode_reward = 0
 
         # Guardado periódico

@@ -159,6 +159,8 @@ python sac.py              # entrenar
 python eval_sac.py         # evaluar todos los checkpoints (10 episodios sin ruido) y elegir el mejor
 python visualize_sac.py    # ver el último modelo entrenado
 python viento.py           # evaluar con viento sobre el torso
+# terreno por partes: CONFIG["terrain"] = True y un total_steps mayor; continúa el último checkpoint de models_sac_propio/
+python test_sac_terreno.py # comprobar que un SAC de piso plano se puede continuar en terreno
 ```
 
 **TD3**

@@ -136,10 +136,14 @@ def load_policy(name, path, env):
         act = lambda x: torch.tanh(net.actor(x)) * net.action_scale + net.action_bias
     elif name.startswith("SAC"):
         from sac import GaussianPolicy
-        net = GaussianPolicy(O, A.shape[0], A)
-        net.load_state_dict(data)
         with open(path.replace("policy_", "vec_normalize_").replace(".pth", ".pkl"), "rb") as f:
-            norm = pickle.load(f).normalize_obs
+            vec = pickle.load(f)
+        n_inputs = len(vec.obs_rms.mean)
+        net = GaussianPolicy(n_inputs, A.shape[0], A)
+        net.load_state_dict(data)
+        norm = vec.normalize_obs
+        if n_inputs > O:  # entrenado con visión
+            norm = lambda o: vec.normalize_obs(np.append(o, terrain_scan(env)))
         act = lambda x: net.sample(x)[2]
     else:
         from td3_train import Actor, RunningNorm

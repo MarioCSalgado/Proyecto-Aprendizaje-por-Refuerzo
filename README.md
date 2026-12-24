@@ -139,6 +139,7 @@ python ppo_funcional_vectorized.py --mode resume                                
 python ppo_funcional_vectorized.py --mode resume --env terrain --total_steps 10000000 \
   --checkpoint checkpoints/checkpoint_5001216.pt                                 # adaptar un modelo que ya camina a terreno variable
 # --env terrain_hard agrega escaleras y piso más resbaladizo; --env terrain_vision, además, le da la altura del suelo por delante
+# --env terrain_skills entrena una dificultad a la vez y después todas juntas
 python test_terreno.py                                                           # comprobar el terreno variable
 python ppo_funcional_vectorized.py --mode eval                                   # evaluar
 python ppo_funcional_vectorized.py --mode eval_modified --difficulty medium      # evaluar en el ambiente modificado
@@ -165,6 +166,8 @@ python viento.py           # evaluar con viento sobre el torso
 cd TD3
 python td3_train.py --run_name TD3_base --stage env --total_steps 3000000   # línea base: recompensa original del ambiente
 # por defecto usa retornos de 3 pasos y LayerNorm en los críticos; TD3 original: --n_step 1 --no_layernorm
+python td3_train.py --run_name TD3_partes --terrain --total_steps 8000000 \
+  --resume runs_td3/TD3_base/td3_best.pt                             # terreno por partes, desde un modelo que ya camina
 python td3_train.py --run_name TD3_stage1_balance --stage balance    # etapa 1: equilibrio
 python td3_train.py --run_name TD3_stage2_walk --stage walk          # etapa 2: caminata
 python td3_train.py --run_name TD3_stage2_walk --stage walk \

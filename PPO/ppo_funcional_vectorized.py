@@ -204,6 +204,13 @@ def ground_height(model, x):
     return np.max(np.where(inside, pos[:, 2] + size[:, 2], 0.0), axis=1, initial=0.0)
 
 
+def measure_fall_from_ground(u):
+    """Humanoid-v5 da por caído al torso fuera de 1-2 m sobre z=0; arriba de un obstáculo hay que medir desde el suelo.
+    Se usa el punto más bajo a su alrededor para no confundir un peldaño que recién empieza con una caída."""
+    ground = ground_height(u.model, u.data.qpos[0] + np.array([-0.5, 0.0, 0.5])).min()
+    u._healthy_z_range = (1.0 + ground, 2.0 + ground)
+
+
 SCAN = np.linspace(-0.3, 1.5, 19)  # m por delante del torso, cada 10 cm
 
 
@@ -232,6 +239,7 @@ class TerrainWrapper(Wrapper):
     MIN_FRICTION = 0.35
     MAX_SLOPE = 6.0      # grados
     MAX_HEIGHT = 0.08    # m
+    LOWEST = 0.3         # la caja más baja de un episodio, como fracción de la más alta
     LENGTHS = (0.2, 6.0, 0.2, 6.0)
     THICKNESS = 1.0      # las cajas suben o bajan enteras: cambiarles el tamaño exigiría recalcular geom_rbound
 
@@ -249,7 +257,7 @@ class TerrainWrapper(Wrapper):
         rng, model = self.env.unwrapped.np_random, self.env.unwrapped.model
         i, length = self.next_box, self.LENGTHS[self.next_box]
         x = self.last_end + rng.uniform(2, 4)
-        top = self.max_height * rng.uniform(0.3, 1) if self.max_height > 0 else -0.05  # sin obstáculos: bajo el piso
+        top = self.max_height * rng.uniform(self.LOWEST, 1) if self.max_height > 0 else -0.05  # sin obstáculos: bajo el piso
         model.geom_pos[1 + i] = [x + length / 2, 0, top - (self.THICKNESS + 0.01) / 2]
         self.box_end[i] = self.last_end = x + length
         self.next_box = (i + 1) % len(self.LENGTHS)
@@ -259,20 +267,31 @@ class TerrainWrapper(Wrapper):
         angle, force = rng.uniform(0, 2 * np.pi), self.max_wind * rng.uniform(0.3, 1)
         self.wind = [force * np.cos(angle), force * np.sin(angle), 0.0]
 
+    def _new_episode(self):
+        self.flat = self.adaptive and self.env.unwrapped.np_random.random() < 0.2
+
+    def _severity(self, kind):
+        """Intensidad (0 a 1) de una dificultad en este episodio."""
+        rng = self.env.unwrapped.np_random
+        level = 0.0 if self.flat else self.level
+        return level * rng.random() if rng.random() < 0.5 else 0.0
+
+    def _update_level(self, fell):
+        if not self.flat:
+            self.level = float(np.clip(self.level + (-0.05 if fell else 0.05), 0, 1))
+
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
         rng, model = self.env.unwrapped.np_random, self.env.unwrapped.model
-        self.flat = self.adaptive and rng.random() < 0.2
-        level = 0.0 if self.flat else self.level
-        severity = lambda: level * rng.random() if rng.random() < 0.5 else 0.0
+        self._new_episode()
 
-        model.geom_friction[self.ground, 0] = 1.0 - severity() * (1.0 - self.MIN_FRICTION)
-        slope, direction = np.deg2rad(severity() * self.MAX_SLOPE), rng.uniform(0, 2 * np.pi)
+        model.geom_friction[self.ground, 0] = 1.0 - self._severity("piso") * (1.0 - self.MIN_FRICTION)
+        slope, direction = np.deg2rad(self._severity("pendiente") * self.MAX_SLOPE), rng.uniform(0, 2 * np.pi)
         model.opt.gravity[:] = -9.81 * np.array(
             [np.sin(slope) * np.cos(direction), np.sin(slope) * np.sin(direction), np.cos(slope)])
-        self.max_wind = severity() * self.MAX_WIND
+        self.max_wind = self._severity("viento") * self.MAX_WIND
         self._new_wind()
-        self.max_height = severity() * self.MAX_HEIGHT
+        self.max_height = self._severity("obstaculos") * self.MAX_HEIGHT
         self.next_box, self.last_end, self.box_end = 0, 1.0, [-np.inf] * len(self.LENGTHS)
         for _ in self.LENGTHS:
             self._place_next_box()
@@ -285,8 +304,8 @@ class TerrainWrapper(Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(action)
         if info["x_position"] > self.box_end[self.next_box] + 2:  # ya quedó atrás
             self._place_next_box()
-        if self.adaptive and not self.flat and (terminated or truncated):
-            self.level = float(np.clip(self.level + (-0.05 if terminated else 0.05), 0, 1))
+        if self.adaptive and (terminated or truncated):
+            self._update_level(terminated)
         return obs, reward, terminated, truncated, info
 
 
@@ -337,18 +356,55 @@ class HardTerrainWrapper(TerrainWrapper):
         return super().reset(**kwargs)
 
     def step(self, action):
-        # Humanoid-v5 da por caído al torso fuera de 1-2 m sobre z=0; en una escalera hay que medir desde el suelo.
-        # Se usa el punto más bajo a su alrededor para no confundir un peldaño que recién empieza con una caída.
-        u = self.env.unwrapped
-        ground = ground_height(u.model, u.data.qpos[0] + np.array([-0.5, 0.0, 0.5])).min()
-        u._healthy_z_range = (1.0 + ground, 2.0 + ground)
+        measure_fall_from_ground(self.env.unwrapped)
         return super().step(action)
+
+
+class SkillTerrainWrapper(TerrainWrapper):
+    """Primero cada dificultad por separado y después todas juntas.
+    Cada episodio ejercita una sola habilidad, y cada una tiene su propio nivel. Cuando las cuatro superan MIX_FROM,
+    la mitad de los episodios las junta, cada una a la intensidad que ya domina, multiplicada por un quinto nivel."""
+    SKILLS = ("piso", "viento", "pendiente", "obstaculos", "juntas")
+    MIN_FRICTION = 0.2
+    MAX_WIND = 30.0
+    MAX_HEIGHT = 0.15
+    LOWEST = 0.8
+    MIX_FROM = 0.5
+    MAX_PAID_SPEED = 2.0  # m/s; con más pasos el agente corría más rápido y se caía más
+
+    def __init__(self, **kwargs):
+        super().__init__(level=np.zeros(len(self.SKILLS)), adaptive=True, **kwargs)
+
+    def _new_episode(self):
+        rng = self.env.unwrapped.np_random
+        together = self.level[:4].min() >= self.MIX_FROM and rng.random() < 0.5
+        self.skill = 4 if together else int(rng.integers(4))
+        self.flat = rng.random() < 0.1
+
+    def _severity(self, kind):
+        k = self.SKILLS.index(kind)
+        if self.flat or self.skill not in (k, 4):
+            return 0.0
+        severity = self.level[k] * self.env.unwrapped.np_random.uniform(0.6, 1)
+        return severity * self.level[4] if self.skill == 4 else severity
+
+    def _update_level(self, fell):
+        if not self.flat:  # baja el doble de lo que sube: se estabiliza donde completa 2 de cada 3 episodios
+            self.level = self.level.copy()
+            self.level[self.skill] = np.clip(self.level[self.skill] + (-0.1 if fell else 0.05), 0, 1)
+
+    def step(self, action):
+        measure_fall_from_ground(self.env.unwrapped)
+        obs, reward, terminated, truncated, info = super().step(action)
+        paid = self.env.unwrapped._forward_reward_weight * self.MAX_PAID_SPEED
+        return obs, reward - max(0.0, info["reward_forward"] - paid), terminated, truncated, info
 
 
 TERRAINS = {
     'terrain': TerrainWrapper,
     'terrain_hard': HardTerrainWrapper,
     'terrain_vision': lambda: TerrainScanWrapper(HardTerrainWrapper()),
+    'terrain_skills': lambda: TerrainScanWrapper(SkillTerrainWrapper()),
 }
 
 
@@ -887,9 +943,11 @@ class PPOAgent:
                 
                 level = ""
                 if getattr(cfg, 'terrain', ''):
-                    terrain_level = np.mean(self.envs.get_attr('level'))
-                    self.writer.add_scalar('charts/terrain_level', terrain_level, last_step)
-                    level = f"nivel={terrain_level:.2f} "
+                    terrain_level = np.atleast_1d(np.mean(self.envs.get_attr('level'), axis=0))
+                    for i, x in enumerate(terrain_level):  # terrain_skills tiene un nivel por habilidad
+                        name = f"_{SkillTerrainWrapper.SKILLS[i]}" if len(terrain_level) > 1 else ""
+                        self.writer.add_scalar('charts/terrain_level' + name, x, last_step)
+                    level = f"nivel={'/'.join(f'{x:.2f}' for x in terrain_level)} "
                 print(f"[steps {last_step}] return={last_ret:.2f} len={last_len} {level}"
                       f"({steps_per_sec:.0f} steps/s)")
             

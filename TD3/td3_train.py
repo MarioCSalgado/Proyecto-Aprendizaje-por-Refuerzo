@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import argparse
 from dataclasses import dataclass
@@ -71,6 +72,23 @@ class RunningNorm:
 
     def load_state_dict(self, d):
         self.count, self.mean, self.m2 = d["count"], d["mean"].copy(), d["m2"].copy()
+
+
+def add_inputs(ckpt, at, extra):
+    """Adapta un checkpoint entrenado sin ver el terreno: agrega `extra` observaciones después de las `at` que ya tenía.
+    Parten con peso 0, así que al comienzo actúa igual que antes."""
+    def widen(w):
+        return torch.cat([w[:, :at], w.new_zeros(len(w), extra), w[:, at:]], dim=1)
+    for net, opt in (("actor", "pi_opt"), ("critic1", "q1_opt"), ("critic2", "q2_opt"),
+                     ("actor_targ", None), ("critic1_targ", None), ("critic2_targ", None)):
+        first = next(iter(ckpt[net]))  # pesos de la primera capa
+        ckpt[net][first] = widen(ckpt[net][first])
+        if opt:
+            adam = ckpt[opt]["state"][0]
+            adam["exp_avg"], adam["exp_avg_sq"] = widen(adam["exp_avg"]), widen(adam["exp_avg_sq"])
+    norm = ckpt["obs_norm"]
+    norm["mean"] = np.append(norm["mean"], np.zeros(extra))
+    norm["m2"] = np.append(norm["m2"], np.full(extra, norm["count"], dtype=np.float64))  # varianza 1
 
 
 # -----------------------------
@@ -210,6 +228,7 @@ class TD3Config:
     # Stage: env = recompensa original del ambiente (línea base) | balance | walk
     stage: str = "env"
     ignore_env_reward: bool = False
+    terrain: bool = False  # terreno por partes (terrain_skills de PPO) en vez del piso plano
 
     # Balance shaping parameters
     h_ref: float = 0.95
@@ -595,7 +614,12 @@ def eval_policy(env_fn, actor, norm, device, episodes=5, render=False):
 def make_env_fn(cfg: TD3Config):
     def _make(render_mode=None):
         # terminación normal: el episodio acaba cuando el torso sale de healthy_z_range (cae)
-        env = gym.make(cfg.env_id, render_mode=render_mode)
+        if cfg.terrain:
+            sys.path.append(str(Path(__file__).resolve().parents[1] / "PPO"))
+            from ppo_funcional_vectorized import TERRAINS
+            env = TERRAINS["terrain_skills"]()
+        else:
+            env = gym.make(cfg.env_id, render_mode=render_mode)
 
         if cfg.stage == "balance":
             env = BalanceShapingWrapper(env, cfg)
@@ -620,6 +644,9 @@ def main():
                     help="env: recompensa original del ambiente (línea base); balance/walk: recompensa modificada")
     ap.add_argument("--ignore_env_reward", action="store_true",
                     help="En balance/walk, usar solo la recompensa modificada, sin la del ambiente")
+    ap.add_argument("--terrain", action="store_true",
+                    help="Terreno por partes, igual que --env terrain_skills de PPO. Continúa un modelo con --resume; "
+                         "no evalúa durante el entrenamiento: comparar los checkpoints con evaluar_robustez.py")
     ap.add_argument("--n_step", type=int, default=3, help="Retornos de n pasos (1 = TD3 original)")
     ap.add_argument("--no_layernorm", action="store_true", help="Críticos sin LayerNorm (TD3 original)")
     ap.add_argument("--render_eval", action="store_true")
@@ -655,7 +682,11 @@ def main():
     eval_every=int(args.eval_every),
     save_every=int(args.save_every),
     print_every=int(args.print_every),
+    terrain=args.terrain,
     )
+    if cfg.terrain:
+        cfg.eval_every = 0          # el ambiente de evaluación partiría en nivel 0, o sea, en plano
+        cfg.resume_warmup = 50_000  # el terreno es nuevo para el modelo: más variedad en el buffer antes de actualizar
 
     device = (
         torch.device("cuda") if (cfg.device == "auto" and torch.cuda.is_available())
@@ -713,6 +744,13 @@ def main():
         ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
         if "obs_norm" not in ckpt:
             raise ValueError(f"{ckpt_path} es anterior a la normalización de observaciones; entrena desde cero.")
+
+        extra = obs_dim - len(ckpt["obs_norm"]["mean"])
+        if extra:
+            add_inputs(ckpt, obs_dim - extra, extra)
+            print(f"[Resume] Se agregaron {extra} entradas con peso 0")
+        if cfg.terrain and "level" in ckpt:
+            env.env.level = ckpt["level"]
 
         actor.load_state_dict(ckpt["actor"])
         critic1.load_state_dict(ckpt["critic1"])
@@ -784,6 +822,10 @@ def main():
             f"avg_len({len(ep_len_window):02d})={mean_len:6.1f} | "
             f"avg_ret({len(ep_ret_window):02d})={mean_ret:7.1f}"
         )
+        if cfg.terrain:
+            msg += " | nivel=" + "/".join(f"{x:.2f}" for x in env.env.level)
+            for skill, x in zip(env.env.SKILLS, env.env.level):
+                log_scalar(f"terrain/{skill}", float(x), step)
         print("\r" + msg, end="", flush=True)
 
         last_print_t = now
@@ -805,6 +847,7 @@ def main():
             "cfg": cfg.__dict__,
             "step": step,
             "best_return": best_return,
+            **({"level": env.env.level} if cfg.terrain else {}),  # nivel de cada habilidad del terreno
         }, ckpt)
         print(f"\n[Save] {ckpt}")
 

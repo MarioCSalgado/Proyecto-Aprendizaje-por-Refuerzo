@@ -97,4 +97,36 @@ for seed in range(20):
     seen_heights = env.observation(np.zeros(348))[348:]
     top = m.geom_pos[1, 2] + m.geom_size[1, 2]
     assert not seen_heights[SCAN < 0.99].any() and np.isclose(seen_heights[np.isclose(SCAN, 1.1)], 10 * top)
+
+# terrain_skills: una habilidad por episodio con su propio nivel, y todas juntas solo cuando cada una está dominada
+env = TERRAINS["terrain_skills"]().env
+model = env.unwrapped.model
+
+
+def active():
+    slope = np.degrees(np.arccos(min(1.0, -model.opt.gravity[2] / 9.81)))
+    return tuple(bool(x) for x in (model.geom_friction[0, 0] < 1, env.max_wind > 0, slope > 0.01, env.max_height > 0))
+
+
+for levels, together in (([0.0] * 5, False), ([0.9, 0.9, 0.9, 0.4, 0.5], False), ([0.8, 0.8, 0.8, 0.8, 0.5], True)):
+    env.level, kinds = np.array(levels), []
+    for seed in range(200):
+        env.reset(seed=seed)
+        on = active()
+        assert on == (False,) * 4 if env.flat or not any(levels) else on == (True,) * 4 if env.skill == 4 \
+            else on == tuple(k == env.skill for k in range(4)), (levels, env.skill, on)
+        assert model.geom_friction[0, 0] >= 0.2 and env.max_wind <= 30 and env.max_height <= 0.15
+        kinds.append(env.skill)
+    assert (4 in kinds) == together and set(range(4)) <= set(kinds), (levels, set(kinds))
+env.level = np.full(5, 0.6)
+for fell, change in ((True, -0.1), (False, 0.05)):
+    before, env.skill, env.flat = env.level, 1, False
+    env._update_level(fell)
+    assert np.allclose(env.level - before, [0, change, 0, 0, 0])
+for speed, discount in ((1.5, 0.0), (4.0, 1.25 * 2.0)):  # lo que pasa de 2 m/s no se paga
+    env.reset(seed=0)
+    env.unwrapped.data.qvel[0] = speed
+    _, reward, _, _, info = env.step(np.zeros(17))
+    paid = sum(info[k] for k in ("reward_survive", "reward_forward", "reward_ctrl", "reward_contact"))
+    assert np.isclose(paid - reward, max(0.0, info["reward_forward"] - 2.5)) and (paid - reward > 1) == (discount > 0)
 print("ok", seen, "escaleras", stairs)

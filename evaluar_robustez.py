@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from ppo_funcional_vectorized import (ActorCritic, HardTerrainWrapper, SlipperyFloorWrapper, SlopedFloorWrapper, TerrainWrapper,
-                                      WindForceWrapper, make_humanoid_with_boxes, terrain_scan)
+                                      WindForceWrapper, make_humanoid_with_boxes, measure_fall_from_ground, terrain_scan)
 
 CHECKPOINTS = {
     "SAC": "SAC/models_sac_propio/policy_5000000.pth",
@@ -61,6 +61,34 @@ class Obstacle(gym.Wrapper):
         return obs, reward, fell, truncated, info
 
 
+class SingleTerrain(TerrainWrapper):
+    """Terreno de intensidad fija, para probar una dificultad a la vez o varias juntas: `friction`, `wind` (N, cambia de dirección
+    cada ~6 s) u obstáculos seguidos de `obstacle` m (topes de 20 cm y plataformas de 6 m, cada 2-4 m)."""
+    def __init__(self, friction=1.0, wind=0.0, obstacle=0.0, **kwargs):
+        super().__init__(level=0.0, adaptive=False, **kwargs)
+        self.friction, self.force, self.obstacle = friction, wind, obstacle
+
+    def _new_wind(self):
+        angle = self.env.unwrapped.np_random.uniform(0, 2 * np.pi)
+        self.wind = [self.force * np.cos(angle), self.force * np.sin(angle), 0.0]
+
+    def _place_next_box(self):
+        i = self.next_box
+        super()._place_next_box()
+        if self.obstacle > 0:
+            self.env.unwrapped.model.geom_pos[1 + i, 2] = self.obstacle - (self.THICKNESS + 0.01) / 2
+
+    def reset(self, **kwargs):
+        obs, info = super().reset(**kwargs)
+        self.env.unwrapped.model.geom_friction[self.ground, 0] = self.friction
+        self.max_wind, self.max_height = self.force, self.obstacle
+        return obs, info
+
+    def step(self, action):
+        measure_fall_from_ground(self.env.unwrapped)
+        return super().step(action)
+
+
 # "izquierda"/"derecha" = hacia dónde empuja el viento o baja la pendiente; se prueban ambas porque la marcha es asimétrica
 # Fuerza en N sobre el torso (el humanoide pesa ~42 kg); fricción normal = 1.0; pendiente en grados
 CONDITIONS = {"normal": lambda e: e}
@@ -81,6 +109,14 @@ for cm in (0.1, 2, 5, 10):  # 0.1 cm: control, no debe cambiar nada
     CONDITIONS[f"tope {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 0.2)
 for cm in (5, 10):
     CONDITIONS[f"escalera {cm}cm"] = lambda e, h=cm / 100: Obstacle(h, 2.0, steps=4)
+for mu in (0.5, 0.4, 0.35, 0.3, 0.25, 0.2):  # una dificultad a la vez, cada vez más fuerte
+    CONDITIONS[f"solo piso {mu}"] = lambda e, mu=mu, **k: SingleTerrain(friction=mu, **k)
+for f in (10, 15, 20, 25, 30, 40):
+    CONDITIONS[f"solo viento {f}N"] = lambda e, f=f, **k: SingleTerrain(wind=f, **k)
+for cm in (5, 8, 10, 12, 15, 20):
+    CONDITIONS[f"solo obstaculos {cm}cm"] = lambda e, h=cm / 100, **k: SingleTerrain(obstacle=h, **k)
+for name, mu, f, cm in (("suave", 0.5, 10, 5), ("media", 0.4, 15, 8), ("fuerte", 0.3, 20, 10)):  # las tres a la vez
+    CONDITIONS[f"juntas {name}"] = lambda e, mu=mu, f=f, h=cm / 100, **k: SingleTerrain(mu, f, h, **k)
 for level in (0.5, 1.0):  # todo mezclado y al azar, como en --env terrain (mixto) y terrain_hard (dificil, 30 s)
     CONDITIONS[f"dificil {level}"] = lambda e, n=level: HardTerrainWrapper(level=n, adaptive=False)
     CONDITIONS[f"mixto {level}"] = lambda e, n=level: TerrainWrapper(level=n, adaptive=False)
@@ -107,10 +143,12 @@ def load_policy(name, path, env):
         act = lambda x: net.sample(x)[2]
     else:
         from td3_train import Actor, RunningNorm
-        act = Actor(O, A.shape[0], float(A.high[0]), data["cfg"]["hidden"])
+        n_inputs = len(data["obs_norm"]["mean"])
+        act = Actor(n_inputs, A.shape[0], float(A.high[0]), data["cfg"]["hidden"])
         act.load_state_dict(data["actor"])
-        norm = RunningNorm(O)
-        norm.load_state_dict(data["obs_norm"])
+        rms = RunningNorm(n_inputs)
+        rms.load_state_dict(data["obs_norm"])
+        norm = (lambda o: rms(np.append(o, terrain_scan(env)))) if n_inputs > O else rms  # entrenado con visión
 
     @torch.no_grad()
     def policy(obs):

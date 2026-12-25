@@ -74,21 +74,32 @@ class RunningNorm:
         self.count, self.mean, self.m2 = d["count"], d["mean"].copy(), d["m2"].copy()
 
 
+WIND = slice(270, 276)  # fuerza externa sobre el torso en la observación de Humanoid-v5
+
+
 def add_inputs(ckpt, at, extra):
     """Adapta un checkpoint entrenado sin ver el terreno: agrega `extra` observaciones después de las `at` que ya tenía.
-    Parten con peso 0, así que al comienzo actúa igual que antes."""
+    Parten con peso 0, así que al comienzo actúa igual que antes.
+    Las entradas del viento también parten de nuevo: en plano casi siempre valen 0, y la red reaccionaba mal a ellas."""
+    norm = ckpt["obs_norm"]
+    calm = -norm["mean"][WIND] / np.sqrt(norm["m2"][WIND] / norm["count"] + 1e-8)  # lo que la red recibía sin viento
+
     def widen(w):
-        return torch.cat([w[:, :at], w.new_zeros(len(w), extra), w[:, at:]], dim=1)
+        w = torch.cat([w[:, :at], w.new_zeros(len(w), extra), w[:, at:]], dim=1)
+        w[:, WIND] = 0
+        return w
     for net, opt in (("actor", "pi_opt"), ("critic1", "q1_opt"), ("critic2", "q2_opt"),
                      ("actor_targ", None), ("critic1_targ", None), ("critic2_targ", None)):
-        first = next(iter(ckpt[net]))  # pesos de la primera capa
+        first, bias = list(ckpt[net])[:2]  # primera capa
+        w = ckpt[net][first]
+        ckpt[net][bias] += w[:, WIND] @ torch.as_tensor(calm, dtype=w.dtype, device=w.device)
         ckpt[net][first] = widen(ckpt[net][first])
         if opt:
             adam = ckpt[opt]["state"][0]
             adam["exp_avg"], adam["exp_avg_sq"] = widen(adam["exp_avg"]), widen(adam["exp_avg_sq"])
-    norm = ckpt["obs_norm"]
     norm["mean"] = np.append(norm["mean"], np.zeros(extra))
     norm["m2"] = np.append(norm["m2"], np.full(extra, norm["count"], dtype=np.float64))  # varianza 1
+    norm["mean"][WIND], norm["m2"][WIND] = 0, 10.0 ** 2 * norm["count"]  # 30 N quedan en 3 desviaciones
 
 
 # -----------------------------
@@ -653,6 +664,7 @@ def main():
     ap.add_argument("--eval_every", type=int, default=100_000)
     ap.add_argument("--save_every", type=int, default=200_000)
     ap.add_argument("--print_every", type=int, default=10_000)
+    ap.add_argument("--replay_size", type=int, default=1_000_000, help="Con --terrain, 1M ocupa ~3 GB de RAM")
     ap.add_argument("--resume", type=str, default=None, help="Ruta a checkpoint .pt para reanudar")
     args = ap.parse_args()
 
@@ -681,6 +693,7 @@ def main():
     device=args.device,
     eval_every=int(args.eval_every),
     save_every=int(args.save_every),
+    replay_size=args.replay_size,
     print_every=int(args.print_every),
     terrain=args.terrain,
     )
@@ -748,7 +761,7 @@ def main():
         extra = obs_dim - len(ckpt["obs_norm"]["mean"])
         if extra:
             add_inputs(ckpt, obs_dim - extra, extra)
-            print(f"[Resume] Se agregaron {extra} entradas con peso 0")
+            print(f"[Resume] Se agregaron {extra} entradas con peso 0 y se reiniciaron las del viento")
         if cfg.terrain and "level" in ckpt:
             env.env.level = ckpt["level"]
 

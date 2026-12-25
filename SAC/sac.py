@@ -202,12 +202,21 @@ def load_latest(env, step=None):
 # ==============================================================================
 # 5. ENTRENAMIENTO CON REINICIO (RESUME)
 # ==============================================================================
+WIND = slice(270, 276)  # fuerza externa sobre el torso en la observación de Humanoid-v5
+
+
 def add_inputs(policy, state, norm, extra):
     """Adapta un checkpoint entrenado sin ver el terreno: agrega `extra` observaciones después de las que ya tenía.
-    Parten con peso 0, así que al comienzo actúa igual que antes."""
-    at = len(norm.obs_rms.mean)
+    Parten con peso 0, así que al comienzo actúa igual que antes.
+    Las entradas del viento también parten de nuevo: en plano casi siempre valen 0, y la red reaccionaba mal a ellas."""
+    rms, at = norm.obs_rms, len(norm.obs_rms.mean)
+    calm = -rms.mean[WIND] / np.sqrt(rms.var[WIND] + norm.epsilon)  # lo que la red recibía sin viento
     def widen(d, key):
-        d[key] = torch.cat([d[key][:, :at], d[key].new_zeros(len(d[key]), extra), d[key][:, at:]], dim=1)
+        w = d[key]
+        if key.endswith("weight"):
+            d[key.replace("weight", "bias")] += w[:, WIND] @ torch.as_tensor(calm, dtype=w.dtype, device=w.device)
+        d[key] = torch.cat([w[:, :at], w.new_zeros(len(w), extra), w[:, at:]], dim=1)
+        d[key][:, WIND] = 0
     widen(policy, "base.0.weight")
     if state:
         for net in ("critic", "critic_target"):
@@ -217,8 +226,8 @@ def add_inputs(policy, state, norm, extra):
         for opt, i in (("policy_opt", 0), ("critic_opt", 0), ("critic_opt", q2_first)):
             widen(state[opt]["state"][i], "exp_avg")
             widen(state[opt]["state"][i], "exp_avg_sq")
-    norm.obs_rms.mean = np.append(norm.obs_rms.mean, np.zeros(extra))
-    norm.obs_rms.var = np.append(norm.obs_rms.var, np.ones(extra))
+    rms.mean, rms.var = np.append(rms.mean, np.zeros(extra)), np.append(rms.var, np.ones(extra))
+    rms.mean[WIND], rms.var[WIND] = 0, 10.0 ** 2  # 30 N quedan en 3 desviaciones
 
 
 def make_env():
@@ -277,7 +286,7 @@ def train():
         if extra:
             add_inputs(policy, st, norm, extra)
             norm.observation_space = env.observation_space
-            print(f"Se agregaron {extra} entradas con peso 0")
+            print(f"Se agregaron {extra} entradas con peso 0 y se reiniciaron las del viento")
 
         agent.policy.load_state_dict(policy)
         if st:

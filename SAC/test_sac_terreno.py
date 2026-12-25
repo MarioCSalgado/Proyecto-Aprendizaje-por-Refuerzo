@@ -27,13 +27,23 @@ sac.train()                                      # terreno: todavía no junta mu
 policy, state, norm = load(1500)
 n = flat["base.0.weight"].shape[1]
 assert n == 348 and policy["base.0.weight"].shape[1] == len(norm.obs_rms.mean) == 367
+keep = [i for i in range(n) if i not in range(270, 276)]
 for new, old in ((policy, flat), (state["critic"], flat_state["critic"])):
     for name in old:
-        if new[name].shape == old[name].shape:
-            assert torch.equal(new[name], old[name]), name
-        else:                                    # las 19 nuevas en 0, y las acciones siguen al final
-            assert torch.equal(new[name][:, :n], old[name][:, :n]) and not new[name][:, n:n + 19].any(), name
+        if new[name].shape != old[name].shape:   # primera capa: viento y altura del suelo en 0, las acciones al final
+            assert torch.equal(new[name][:, keep], old[name][:, keep]), name
+            assert not new[name][:, sac.WIND].any() and not new[name][:, n:n + 19].any(), name
             assert torch.equal(new[name][:, n + 19:], old[name][:, n:]), name
+        elif name not in ("base.0.bias", "q1.0.bias", "q2.0.bias"):
+            assert torch.equal(new[name], old[name]), name
+
+calm = np.random.randn(5, n)                     # sin viento, actúa igual que antes
+calm[:, sac.WIND] = 0
+first = lambda p, norm, o: p["base.0.weight"] @ torch.as_tensor(norm.normalize_obs(o)).float().T.to(p["base.0.weight"].device) + p["base.0.bias"][:, None]
+flat_norm.obs_rms.mean[keep] = norm.obs_rms.mean[keep]  # las estadísticas siguieron cambiando en el terreno
+flat_norm.obs_rms.var[keep] = norm.obs_rms.var[keep]
+norm.obs_rms.mean[sac.WIND] = 0
+assert torch.allclose(first(policy, norm, np.append(calm, np.zeros((5, 19)), 1)), first(flat, flat_norm, calm), atol=1e-3)
 
 level = np.array([0.9, 0.9, 0.9, 1.0, 0.5])
 state["level"] = level
